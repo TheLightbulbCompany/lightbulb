@@ -451,6 +451,7 @@ def _pause(i: int) -> dict:
             }
         ],
         "memory": [{"text": "MEMORY", "title": "Notes"}],
+        "recent_work": [{"app_id": "docs.example.com", "title": "Q3 plan", "ago": f"{12 + i}m ago", "text": "NOTE"}],
         "clipboard": {"text": "CLIP", "ago_s": 5 + 3 * i},
         "utc_offset_min": 60,
     }
@@ -465,6 +466,9 @@ async def test_only_the_last_part_changes_between_pauses_in_one_place(on):
     assert len({c["parts"][-1] for c in on.calls}) == 5
     for c in on.calls:
         assert " ago" not in "".join(c["parts"][:-1])  # nothing that ticks before a breakpoint
+    first = on.calls[0]["parts"]
+    assert "[N1 · docs.example.com · Q3 plan]\nNOTE" in first[1]  # the note sits with the windows, keyed
+    assert "N1: looked at 12m ago" in first[-1] and "N1: looked at 16m ago" in on.calls[4]["parts"][-1]
 
 
 async def test_a_memory_change_keeps_the_person_window_and_screen_parts(on):
@@ -570,8 +574,9 @@ async def test_recent_work_is_in_the_prompt_with_app_title_and_ago(on):
     note = {"app_id": "docs.example.com", "title": "Q3 plan", "ago": "12m ago", "text": "WORK-NOTE budget is 40k"}
     await post(body=BODY | {"recent_work": [note, "BARE-NOTE"]})
     user = on.calls[0]["user"]
-    assert "<looked_at_in_the_last_45_minutes>\n[docs.example.com · Q3 plan · 12m ago]\nWORK-NOTE" in user
-    assert "---\nBARE-NOTE\n</looked_at_in_the_last_45_minutes>" in user
+    assert "<looked_at_in_the_last_45_minutes>\n[N1 · docs.example.com · Q3 plan]\nWORK-NOTE" in user
+    assert "---\n[N2]\nBARE-NOTE\n</looked_at_in_the_last_45_minutes>" in user
+    assert "<ages>\nN1: looked at 12m ago\n</ages>" in user  # the age, after the breakpoints
     assert "`work` (something they looked at in the last 45 minutes)" in on.calls[0]["developer"]
 
 
@@ -846,12 +851,40 @@ async def test_a_breakpoint_refusal_is_dropped_too(monkeypatch):
     assert len(sent) == 2 and sent[1]["messages"][1]["content"] == "A\n\nC"
 
 
-async def test_a_400_about_something_else_is_still_an_error(monkeypatch):
+async def test_a_400_about_something_else_is_still_an_error_and_keeps_the_cache_fields(monkeypatch):
     other = {"error": {"message": "Invalid value for 'max_completion_tokens'."}}
-    p, sent = _openai(monkeypatch, httpx.Response(400, json=other))
+    p, sent = _openai(monkeypatch, httpx.Response(400, json=other), httpx.Response(400, json=other))
     with pytest.raises(ac.ProviderError) as e:
         await p.complete("dev", ["A\n\n", "C"], 80, "k", 4.0)
-    assert str(e.value) == "status_400" and len(sent) == 1 and p.cache_fields is True
+    assert str(e.value) == "status_400" and p.cache_fields is True
+    assert len(sent) == 2 and "prompt_cache_options" not in sent[1]  # one plain retry, then the error
+
+
+async def test_a_refusal_that_does_not_name_the_field_still_answers(monkeypatch):
+    vague = {"error": {"message": "Invalid request."}}
+    p, sent = _openai(monkeypatch, httpx.Response(400, json=vague), httpx.Response(200, json=_OK))
+    comp = await p.complete("dev", ["A\n\n", "C"], 80, "k", 4.0)
+    assert comp.text and comp.cache_fields is False and p.cache_fields is False and len(sent) == 2
+
+
+async def test_logprobs_and_cache_refusals_together_cost_at_most_two_retries(monkeypatch):
+    lp = {"error": {"message": "logprobs are not supported with reasoning models."}}
+    p, sent = _openai(
+        monkeypatch,
+        httpx.Response(400, json=lp),
+        httpx.Response(400, json=_CACHE_REFUSED),
+        httpx.Response(200, json=_OK),
+    )
+    comp = await p.complete("dev", ["A\n\n", "C"], 80, "k", 4.0)
+    assert comp.text and len(sent) == 3 and p.logprobs is False and p.cache_fields is False
+    assert "logprobs" not in sent[2] and "prompt_cache_options" not in sent[2]
+
+
+async def test_a_plain_reach_request_never_retries_a_400(monkeypatch):
+    p, sent = _openai(monkeypatch, httpx.Response(400, json={"error": {"message": "bad"}}))
+    with pytest.raises(ac.ProviderError):
+        await p.complete("dev", "reach prompt", 48, "k", 3.0)
+    assert len(sent) == 1 and p.cache_fields is True
 
 
 async def test_the_cache_retry_counts_once_against_the_daily_ceiling(on, monkeypatch, caplog):

@@ -627,8 +627,9 @@ class OpenAIProvider:
             "prompt_cache_key": cache_key,
             "safety_identifier": cache_key,
         }
+        plain_retry = False
         for _ in range(3):  # at most one refusal of logprobs and one of the cache fields
-            cached = isinstance(user, list) and self.cache_fields
+            cached = isinstance(user, list) and self.cache_fields and not plain_retry
             body["messages"][1]["content"] = _content(user) if cached else _plain(user)
             if cached:  # explicit breakpoints only: no implicit write of the whole, never-repeated prompt
                 body["prompt_cache_options"] = {"mode": "explicit"}
@@ -652,17 +653,21 @@ class OpenAIProvider:
             if r.status_code == 400 and self.logprobs and "logprob" in r.text.lower():
                 self.logprobs = False
                 continue
-            if r.status_code == 400 and cached and "prompt_cache" in r.text.lower():
-                self.cache_fields = False
-                logger.warning(
-                    "autocomplete: the provider refused the prompt-cache fields; sending without them until restart "
-                    "model=%s",
-                    settings.SPARK_AUTOCOMPLETE_MODEL,
-                )
+            if r.status_code == 400 and cached:
+                # Any 400 while the cache fields went out, whether or not its message names them: the same request
+                # once more without them. A refused request generates nothing, so this costs one round trip; if the
+                # plain one answers, the fields were the cause (below), and if it fails too, they were not.
+                plain_retry = True
                 continue
             if r.status_code != 200:
                 raise ProviderError(f"status_{r.status_code}")
             break
+        if plain_retry and self.cache_fields:
+            self.cache_fields = False  # until the process restarts, which probes again
+            logger.warning(
+                "autocomplete: the provider refused the prompt-cache fields; sending without them until restart model=%s",
+                settings.SPARK_AUTOCOMPLETE_MODEL,
+            )
         try:
             data = r.json()
             choice = data["choices"][0]

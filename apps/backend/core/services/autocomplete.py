@@ -447,7 +447,14 @@ def context_counts(req: CompleteRequest) -> dict[str, int | str]:
         "style_n": sum(1 for t in req.style if t.strip()),
         "style_c": sum(len(t) for t in req.style),
         "mind_n": sum(1 for m in req.mind if m.text.strip()),
-        "work_n": len(req.recent_work),
+        "work_n": len(
+            notes := [
+                w.text if isinstance(w, RecentWork) else w
+                for w in req.recent_work
+                if (w.text if isinstance(w, RecentWork) else w).strip()
+            ]
+        ),
+        "work_c": sum(map(len, notes)),
         "reach_n": len(req.reaches_for),
         "clip": int(bool(req.clipboard and req.clipboard.text.strip())),
         "clip_c": len(req.clipboard.text) if req.clipboard else 0,

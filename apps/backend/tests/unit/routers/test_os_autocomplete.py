@@ -500,6 +500,19 @@ async def test_recent_work_is_in_the_prompt_with_app_title_and_ago(on):
     assert "`work` (something they looked at in the last 45 minutes)" in on.calls[0]["developer"]
 
 
+async def test_the_log_counts_notes_that_reach_the_prompt(on, caplog):
+    caplog.set_level(logging.INFO)
+    notes = [
+        {"app_id": "docs.example.com", "title": "Q3 plan", "ago": "12m ago", "text": "x" * 30},
+        {"text": ""},
+        "y" * 5,
+    ]
+    await post(body=BODY | {"recent_work": notes})
+    got = _line(caplog, "complete")
+    assert (got["work_n"], got["work_c"]) == ("2", "35")
+    assert "Q3 plan" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
 @pytest.mark.parametrize(
     "notes,source",
     [
@@ -691,7 +704,7 @@ async def test_the_complete_line_counts_every_part_and_logs_no_text(on, caplog):
         "kind": "cont", "shown": "True", "source": "memory",
         "mem_n": "2", "mem_c": "150", "lmem_n": "1", "lmem_c": "7",
         "flow_n": "2", "flow_c": "55", "screen_c": str(tree), "tree": "1", "form_c": str(len("To: Sam\nSubject: Hi")),
-        "voice_n": "1", "voice_c": "11", "style_n": "2", "style_c": "26", "mind_n": "1", "work_n": "1",
+        "voice_n": "1", "voice_c": "11", "style_n": "2", "style_c": "26", "mind_n": "1", "work_n": "1", "work_c": "1",
         "reach_n": "2", "clip": "1", "clip_c": "9", "conv": "1", "conv_header_c": "3", "conv_recipients_n": "1",
         "before_c": str(len(BODY["before"])), "after_c": "4", "declined": "1", "cache_write_tokens": "0",
     }  # fmt: skip

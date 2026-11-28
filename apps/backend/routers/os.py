@@ -537,7 +537,7 @@ def _live_session(session: Any) -> dict:
 
 def _client(client: Any) -> dict:
     """The app's description of itself, stored with the session (never sent to OpenAI): its version and
-    protocol as short strings, which assistant it runs (`brain`) and whether it has full access, whether usage data is on (`analytics`) and its `platform`. Unknown keys
+    protocol as short strings, which assistant it runs (`brain`) and whether it has full access, whether usage data is on (`analytics`) and its `platform` (`mac`, `windows` or `ios`). Unknown keys
     and known keys with a bad value are dropped."""
     client = client if isinstance(client, dict) else {}
     out = {k: str(client[k])[:64] for k in ("appVersion", "protocol") if k in client}
@@ -547,7 +547,7 @@ def _client(client: Any) -> dict:
         out["fullAccess"] = client["fullAccess"]
     if type(client.get("analytics")) is bool:
         out["analytics"] = client["analytics"]
-    if client.get("platform") in ("mac", "windows"):
+    if client.get("platform") in ("mac", "windows", "ios"):
         out["platform"] = client["platform"]
     return out
 

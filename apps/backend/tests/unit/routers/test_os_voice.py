@@ -429,6 +429,19 @@ async def test_client_analytics_and_platform_are_kept(ddb, clock, no_sideband, o
     }
 
 
+async def test_ios_platform_is_kept(ddb, clock, no_sideband, openai):
+    client = {"appVersion": "0.1.0", "protocol": "ios-1", "analytics": True, "platform": "ios"}
+    r = await create(client=client)
+    assert r.status_code == 201, r.text
+    assert rec(ddb, r.json()["sessionId"])["client"] == client
+
+
+async def test_phone_session_without_delegation(ddb, clock, no_sideband, openai):
+    r = await create(session={"instructions": "hi", "audio": {"output": {"voice": "marin"}}})
+    assert r.status_code == 201, r.text
+    assert "delegation" not in sent(openai)["session"]
+
+
 @pytest.mark.parametrize("client", [{"analytics": "no", "platform": "linux"}, {"analytics": 0, "platform": ["mac"]}])
 async def test_bad_analytics_and_platform_are_dropped(ddb, clock, no_sideband, openai, client):
     r = await create(client=client)

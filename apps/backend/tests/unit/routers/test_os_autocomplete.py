@@ -473,6 +473,67 @@ async def test_eager_leans_the_bar_by_at_most_a_tenth(on, eager, shown):
     assert (await post(body=body)).json()["show"] is shown
 
 
+def test_recent_work_notes_take_the_915_shape_and_the_old_ones():
+    req = ac.CompleteRequest.model_validate(
+        {
+            "recent_work": [
+                {"app_id": "docs.example.com", "title": "t" * 120, "ago": "12m ago", "text": "x" * 500},
+                "a bare note",
+                {"text": "a text-only note"},
+                {"app_id": "com.apple.Notes", "text": "n"},
+                {"app_id": "five", "text": "dropped"},
+            ]
+        }
+    )
+    first = req.recent_work[0]
+    assert len(req.recent_work) == 4
+    assert (first.app_id, len(first.title), first.ago, len(first.text)) == ("docs.example.com", 90, "12m ago", 420)
+    assert req.recent_work[1] == "a bare note" and req.recent_work[2].text == "a text-only note"
+
+
+async def test_recent_work_is_in_the_prompt_with_app_title_and_ago(on):
+    note = {"app_id": "docs.example.com", "title": "Q3 plan", "ago": "12m ago", "text": "WORK-NOTE budget is 40k"}
+    await post(body=BODY | {"recent_work": [note, "BARE-NOTE"]})
+    user = on.calls[0]["user"]
+    assert "<looked_at_in_the_last_45_minutes>\n[docs.example.com · Q3 plan · 12m ago]\nWORK-NOTE" in user
+    assert "---\nBARE-NOTE\n</looked_at_in_the_last_45_minutes>" in user
+    assert "`work` (something they looked at in the last 45 minutes)" in on.calls[0]["developer"]
+
+
+async def test_the_log_counts_notes_that_reach_the_prompt(on, caplog):
+    caplog.set_level(logging.INFO)
+    notes = [
+        {"app_id": "docs.example.com", "title": "Q3 plan", "ago": "12m ago", "text": "x" * 30},
+        {"text": ""},
+        "y" * 5,
+    ]
+    await post(body=BODY | {"recent_work": notes})
+    got = _line(caplog, "complete")
+    assert (got["work_n"], got["work_c"]) == ("2", "35")
+    assert "Q3 plan" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "notes,source",
+    [
+        (
+            [{"app_id": "docs.example.com", "text": "a"}, {"app_id": "docs.example.com", "text": "b"}],
+            {"kind": "work", "apps": ["docs.example.com"]},
+        ),
+        ([{"app_id": "docs.example.com", "text": "a"}, {"app_id": "com.apple.Notes", "text": "b"}], {"kind": "work"}),
+        ([{"text": "a"}], {"kind": "work"}),
+        (["a bare note"], {"kind": "work"}),
+        ([{"app_id": "A", "text": "real"}, {"app_id": "B", "text": ""}], {"kind": "work", "apps": ["A"]}),
+        ([{"app_id": "A", "text": ""}], {"kind": "work"}),  # no note reached the prompt
+        ([{"app_id": "", "text": "a"}], {"kind": "work"}),
+    ],
+)
+async def test_a_note_can_be_the_source(on, notes, source):
+    on.text = "#80 work\n Sure, the budget is 40k."
+    a = (await post(body=BODY | {"recent_work": notes})).json()
+    assert a["source"] == source and a["option_sources"] == [source]
+
+
 async def test_a_provider_failure_is_502(on, monkeypatch):
     async def fail(*a, **k):
         raise ac.ProviderError("timeout")
@@ -643,7 +704,7 @@ async def test_the_complete_line_counts_every_part_and_logs_no_text(on, caplog):
         "kind": "cont", "shown": "True", "source": "memory",
         "mem_n": "2", "mem_c": "150", "lmem_n": "1", "lmem_c": "7",
         "flow_n": "2", "flow_c": "55", "screen_c": str(tree), "tree": "1", "form_c": str(len("To: Sam\nSubject: Hi")),
-        "voice_n": "1", "voice_c": "11", "style_n": "2", "style_c": "26", "mind_n": "1", "work_n": "1",
+        "voice_n": "1", "voice_c": "11", "style_n": "2", "style_c": "26", "mind_n": "1", "work_n": "1", "work_c": "1",
         "reach_n": "2", "clip": "1", "clip_c": "9", "conv": "1", "conv_header_c": "3", "conv_recipients_n": "1",
         "before_c": str(len(BODY["before"])), "after_c": "4", "declined": "1", "cache_write_tokens": "0",
     }  # fmt: skip

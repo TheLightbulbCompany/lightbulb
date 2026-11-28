@@ -254,9 +254,9 @@ def kind_of(req: CompleteRequest) -> Kind:
 
 # --- the prompt ---------------------------------------------------------------------------------------------
 # Laid out for OpenAI's prompt cache (developers.openai.com/api/docs/guides/prompt-caching): the user message is up to
-# five text parts, ordered by how often they change, most stable first. Each part but the last ends in an explicit
+# four text parts, ordered by how often they change, most stable first. Each part but the last ends in an explicit
 # cache breakpoint (Chat Completions `prompt_cache_breakpoint`, up to 4 per request), so a change in memory keeps the
-# cached person and window parts. Nothing that ticks with the clock sits before a breakpoint: relative ages are keyed
+# cached person and window parts; memory itself sits in the last part, as ordinary input. Nothing that ticks with the clock sits before a breakpoint: relative ages are keyed
 # (V1, W1…) and listed in <ages>, in the last part with everything else that changes at every pause.
 
 _FORMAT = """Output format, exactly:
@@ -428,10 +428,10 @@ def messages(req: CompleteRequest, kind: Kind, now: datetime | None = None) -> t
         [_tag("looked_at_in_the_last_45_minutes", work), _tag("recent_windows", flow)],
         # this window: changes when its content changes
         [_tag("thread", thread), _tag("window", window), _tag("screen", screen), _tag("form", form)],
-        # memory for the moment: changes as the sentence changes
-        [_tag("memory", memory)],
-        # every pause
+        # memory for the moment, then every pause. Memory changes as the sentence changes, so it takes no breakpoint
+        # of its own: one after it was written at 1.25x at every pause and never read (prod, 2026-11-28)
         [
+            _tag("memory", memory),
             _tag("reaches_for", "\n".join(f"- {r}" for r in req.reaches_for)),
             _tag("clipboard", clipboard),
             _tag("last_is_mine", last),

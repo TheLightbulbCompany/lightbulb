@@ -430,7 +430,9 @@ async def test_the_prompt_uses_every_context_field_stable_parts_first(on):
     assert "CURRENT-VISIT" not in user  # the current visit is <screen> already
     assert "[V1, Slack]\nVOICE-1" in user and "[W1 · Calendar, stayed 12 s]\nFLOW-1" in user
     parts = on.calls[0]["parts"]
-    assert len(parts) == 5 and parts[-1].startswith("<reaches_for>")  # person, windows, this window, memory, now
+    # person, windows, this window, then memory with everything per pause: memory changes at every pause, so a
+    # breakpoint after it would be written at 1.25x each time and never read (prod, 2026-11-28)
+    assert len(parts) == 4 and parts[-1].startswith("<memory>") and "<reaches_for>" in parts[-1]
     assert on.calls[0]["cache_key"] == ac.cache_key("user_a") and "user_a" not in on.calls[0]["cache_key"]
 
 
@@ -462,7 +464,7 @@ async def test_only_the_last_part_changes_between_pauses_in_one_place(on):
     for i in range(5):
         await post(body=_pause(i))
     cached = {tuple(c["parts"][:-1]) for c in on.calls}
-    assert len(cached) == 1 and len(on.calls[0]["parts"]) == 5
+    assert len(cached) == 1 and len(on.calls[0]["parts"]) == 4
     assert len({c["parts"][-1] for c in on.calls}) == 5
     for c in on.calls:
         assert " ago" not in "".join(c["parts"][:-1])  # nothing that ticks before a breakpoint
@@ -475,7 +477,25 @@ async def test_a_memory_change_keeps_the_person_window_and_screen_parts(on):
     await post(body=_pause(0))
     await post(body=_pause(1) | {"memory": [{"text": "OTHER MEMORY"}]})
     a, b = (c["parts"] for c in on.calls)
-    assert a[:3] == b[:3] and a[3] != b[3]
+    assert a[:3] == b[:3] and a[3] != b[3] and len(a) == len(b) == 4
+
+
+async def test_no_breakpoint_follows_memory(on, monkeypatch):
+    """Breakpoints after parts 1 to 3 only; memory goes out as ordinary input, in the last, unmarked part."""
+    real, sent = _openai(monkeypatch, httpx.Response(200, json=_OK))
+    monkeypatch.setattr(ac, "provider", real)
+    await post(body=_pause(0))
+    content = sent[0]["messages"][1]["content"]
+    marked = [c for c in content if "prompt_cache_breakpoint" in c]
+    assert len(marked) == 3 and not any("<memory>" in c["text"] for c in marked)
+    assert "<memory>" in content[-1]["text"] and "prompt_cache_breakpoint" not in content[-1]
+
+
+async def test_the_model_reads_the_same_text_as_before_the_split(on):
+    """Only where the breakpoints sit moved: the joined text keeps memory right before the per-pause parts."""
+    await post(body=_pause(0))
+    user = on.calls[0]["user"]
+    assert user.index("</memory>\n\n<clipboard>") > user.index("</screen>")
 
 
 async def test_the_parts_join_to_text_with_blank_lines_between(on):

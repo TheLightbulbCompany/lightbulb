@@ -148,6 +148,18 @@ class Settings(BaseSettings):
     # What a minute of Spark voice costs us (gpt-live-1.1): a calibration value for the margin metric, unverified.
     SPARK_VOICE_USD_PER_MIN: float = 0.05
 
+    #: Apple push key for Spark's sealed phone alerts (core/services/apns.py has the JSON shape). From Secrets Manager;
+    #: the CDK placeholder is not that shape, so alerts answer "unconfigured" until the owner stores the real key.
+    APNS_KEY: str = ""
+    #: The iPhone app's bundle id (APNs `apns-topic` for an alert).
+    APNS_TOPIC: str = "co.isol8.mobile"
+    #: Shared secret between this backend and Spark's relay (Cloudflare Worker): the relay's push hand-off and the
+    #: backend's forget-user call carry it as X-Relay-Secret. Empty: the push route refuses every caller.
+    RELAY_SECRET: str = ""
+    #: The relay's origin (https://spark-relay-<env>.<subdomain>.workers.dev). Empty: the relay is not deployed and an
+    #: account deletion has no relay records to forget.
+    RELAY_URL: str = ""
+
     # HMAC key for service-token JWTs (``service_token.py``): Spark's checkout and portal links.
     PAPERCLIP_SERVICE_TOKEN_KEY: str = ""
     # Public URL of the frontend (e.g. https://dev.thelightbulb.company).

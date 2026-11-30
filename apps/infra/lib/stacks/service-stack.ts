@@ -30,6 +30,10 @@ export interface SecretNames {
   openaiApiKey: string;
   /** HMAC key for Spark's signed checkout/portal links (core/services/service_token.py). */
   paperclipServiceTokenKey: string;
+  /** Apple push key (JSON) for Spark's sealed phone alerts (core/services/apns.py). */
+  apnsKey: string;
+  /** Shared secret between the backend and Spark's relay Worker (apps/relay). */
+  relaySecret: string;
 }
 
 export interface ServiceStackProps extends cdk.StackProps {
@@ -49,6 +53,13 @@ export interface ServiceStackProps extends cdk.StackProps {
   kmsKeyArn: string;
   cluster: ecs.ICluster;
 }
+
+/**
+ * The Cloudflare account's workers.dev subdomain (plan 2, Amendment A, Task A.3: the owner picks it). Unset until the dev
+ * relay is deployed; the engine (packages/daemon/src/remote/relay.ts) and the phone (apps/ios/src/config.ts) have the
+ * same constant.
+ */
+const RELAY_SUBDOMAIN = "";
 
 /** The DynamoDB tables the backend reads and writes (DatabaseStack). */
 const SPARK_TABLES = ["users", "containers", "spark-transcripts", "webhook-event-dedup"];
@@ -247,6 +258,11 @@ export class ServiceStack extends cdk.Stack {
       PUBLIC_API_BASE:
         env === "prod" ? `https://api.${rootDomain}` : `https://api-${env}.${rootDomain}`,
       DYNAMODB_TABLE_PREFIX: tablePrefix(env),
+      // The iPhone app's bundle id: the apns-topic of Spark's phone alerts.
+      APNS_TOPIC: "co.isol8.mobile",
+      // Spark's relay (apps/relay): the Worker spark-relay-<env> under the account's workers.dev subdomain. Empty while
+      // RELAY_SUBDOMAIN is unset (the relay is not deployed yet): an account deletion then has no relay records to forget.
+      RELAY_URL: RELAY_SUBDOMAIN ? `https://spark-relay-${env === "prod" ? "prod" : "dev"}.${RELAY_SUBDOMAIN}.workers.dev` : "",
       // Spark's $20/month subscription (the Mac app's person-keyed plan).
       STRIPE_SPARK_PRICE_ID:
         env === "prod"
@@ -290,6 +306,8 @@ export class ServiceStack extends cdk.Stack {
       secret("POSTHOG_PROJECT_API_KEY", "ImportPosthogProjectApiKey", props.secretNames.posthogProjectApiKey),
       secret("PAPERCLIP_SERVICE_TOKEN_KEY", "ImportPaperclipServiceTokenKey", props.secretNames.paperclipServiceTokenKey),
       secret("OPENAI_API_KEY", "ImportOpenaiApiKey", props.secretNames.openaiApiKey),
+      secret("APNS_KEY", "ImportApnsKey", props.secretNames.apnsKey),
+      secret("RELAY_SECRET", "ImportRelaySecret", props.secretNames.relaySecret),
     ]);
 
     const taskDef = new ecs.FargateTaskDefinition(this, "TaskDef", {

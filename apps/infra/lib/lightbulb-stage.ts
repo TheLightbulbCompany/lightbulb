@@ -103,6 +103,8 @@ export class LightbulbStage extends cdk.Stage {
         stripeWebhookSecret: `lightbulb/${env}/stripe_webhook_secret`,
         posthogProjectApiKey: `lightbulb/${env}/posthog_project_api_key`,
         openaiApiKey: `lightbulb/${env}/openai_api_key`,
+        apnsKey: `lightbulb/${env}/apns_key`,
+        relaySecret: `lightbulb/${env}/relay_secret`,
         paperclipServiceTokenKey: auth.paperclipServiceTokenKey.secretName,
       },
       kmsKeyArn: auth.kmsKey.keyArn,

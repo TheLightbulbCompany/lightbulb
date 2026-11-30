@@ -19,6 +19,14 @@ describe("AuthStack secrets", () => {
     template.hasResourceProperties("AWS::SecretsManager::Secret", { Name: "lightbulb/dev/ses_ingest_secret" });
   });
 
+  test("holds the Apple push key (set by the owner) and a generated 64-character relay secret", () => {
+    template.hasResourceProperties("AWS::SecretsManager::Secret", { Name: "lightbulb/dev/apns_key" });
+    template.hasResourceProperties("AWS::SecretsManager::Secret", {
+      Name: "lightbulb/dev/relay_secret",
+      GenerateSecretString: { PasswordLength: 64, ExcludePunctuation: true },
+    });
+  });
+
   test("drops the secrets Spark does not use", () => {
     const rendered = JSON.stringify(template.toJSON());
     for (const gone of ["gog-keyring-password", "ws_internal_secret", "network_proof_key", "metronome_api_key", "platform_ops_token_key"]) {

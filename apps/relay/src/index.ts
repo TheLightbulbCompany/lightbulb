@@ -98,7 +98,7 @@ export default {
       const m = parseLinkSend(b);
       if (!m) return status(422);
       const r = await user.linkSend(m);
-      return r === 'sent' ? json({ sent: true }) : r === 'offline' ? json({ detail: 'offline' }, 409) : status(403);
+      return r === 'sent' ? json({ sent: true }) : r === 'forbidden' ? status(403) : json({ detail: 'offline', notified: r.notified }, 409);
     }
     const one = /^\/os\/devices\/([^/]+)$/.exec(pathname);
     if (one && (req.method === 'PUT' || req.method === 'DELETE')) {

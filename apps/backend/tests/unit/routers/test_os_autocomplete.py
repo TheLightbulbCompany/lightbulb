@@ -924,3 +924,13 @@ async def test_the_log_line_says_when_the_cache_fields_were_sent(on, monkeypatch
     caplog.set_level(logging.INFO)
     await post()
     assert "cache_fields=1" in next(m.getMessage() for m in caplog.records if "autocomplete complete" in m.getMessage())
+
+
+@pytest.mark.parametrize("extra", [{}, {"trigger": "summon", "before": ""}])
+async def test_both_prompts_say_a_conversation_is_a_reply_to_the_other_person(on, extra):
+    # Opsis's client carries "The message they are replying to:" (teardown section 5); in Messages the model read
+    # the thread every time but sourced 249 of 261 suggestions to the draft (research 2026-11-29, 0.4 item 1).
+    await post(body=BODY | extra)
+    developer = on.calls[0]["developer"]
+    assert "the person is replying to the latest message from the other person" in developer
+    assert "<thread> names who they are writing to" in developer

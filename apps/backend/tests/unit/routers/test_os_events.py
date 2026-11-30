@@ -52,6 +52,9 @@ VALID = {
     "automation_fired": {"ok": True, "brain": False},
     "task_stopped": {"task_id": TASK_ID, "how": "said"},
     "feature_used": {"feature": "dictation"},
+    "phone_paired": {},
+    "conversation_started": {"mode": "voice_only"},
+    "answer_sent": {"from": "island"},
 }
 
 
@@ -185,6 +188,9 @@ ENGINE_TABLE = {
     "task_started": ["source", "talk_kind", "task_id"],
     "update_installed": ["from_version", "to_version"],
     "upgrade_clicked": [],
+    "phone_paired": [],
+    "conversation_started": ["mode"],
+    "answer_sent": ["from"],
 }
 
 
@@ -200,6 +206,8 @@ ENUMS = {  # the canonical values of each new enum; the engine sends exactly the
     ("permission_denied", "permission"): ["microphone", "accessibility", "screen_recording"],
     ("task_stopped", "how"): ["pressed", "said", "other"],
     ("feature_used", "feature"): ["automation_created", "dictation", "marks"],
+    ("conversation_started", "mode"): ["extension", "voice_only"],
+    ("answer_sent", "from"): ["app", "island", "alert"],
     ("heard_from_answered", "choice"): [
         "friend_or_invite", "x_twitter", "youtube", "tiktok_reels", "reddit", "hacker_news", "product_hunt",
         "newsletter_or_podcast", "search_or_ai_assistant", "windows_store", "other", "skipped",
@@ -371,6 +379,27 @@ async def test_windows_and_mac_os_versions_pass(osv, ph, ddb):
     await send("app_opened", osVersion=osv, platform="windows")
     p = ph.captures[0]["properties"]
     assert p["os_version"] == osv and p["platform"] == "windows"
+
+
+async def test_ios_platform_is_kept(ph, ddb):
+    await send("app_opened", platform="ios")
+    assert ph.captures[0]["properties"]["platform"] == "ios"
+
+
+def _seed(ddb, user, **attrs):
+    ddb.put_item(Item={"user_id": user, **attrs})
+
+
+async def test_an_opted_out_account_sends_no_events(ph, ddb):
+    _seed(ddb, "user_a", os_analytics_off=True)
+    assert (await send("phone_paired", {}, A)).status_code == 204
+    assert ph.captures == []
+
+
+async def test_the_optout_event_itself_is_never_dropped(ph, ddb):
+    _seed(ddb, "user_a", os_analytics_off=True)
+    await send("analytics_optout_set", {"on": False}, A)
+    assert len(ph.named("analytics_optout_set")) == 1
 
 
 async def test_a_bad_platform_is_omitted(ph, ddb):

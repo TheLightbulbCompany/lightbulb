@@ -55,11 +55,11 @@ export interface ServiceStackProps extends cdk.StackProps {
 }
 
 /**
- * The Cloudflare account's workers.dev subdomain (plan 2, Amendment A, Task A.3: the owner picks it). Unset until the dev
- * relay is deployed; the engine (packages/daemon/src/remote/relay.ts) and the phone (apps/ios/src/config.ts) have the
- * same constant.
+ * The Cloudflare account's workers.dev subdomain (Task A.3); the engine (packages/daemon/src/remote/relay.ts) and the
+ * phone (apps/ios/src/config.ts) have the same constant. RELAY_PROD_LIVE turns prod on once spark-relay-prod is deployed.
  */
-const RELAY_SUBDOMAIN = "";
+const RELAY_SUBDOMAIN = "thelightbulb";
+const RELAY_PROD_LIVE = false;
 
 /** The DynamoDB tables the backend reads and writes (DatabaseStack). */
 const SPARK_TABLES = ["users", "containers", "spark-transcripts", "webhook-event-dedup"];
@@ -260,9 +260,9 @@ export class ServiceStack extends cdk.Stack {
       DYNAMODB_TABLE_PREFIX: tablePrefix(env),
       // The iPhone app's bundle id: the apns-topic of Spark's phone alerts.
       APNS_TOPIC: "co.isol8.mobile",
-      // Spark's relay (apps/relay): the Worker spark-relay-<env> under the account's workers.dev subdomain. Empty while
-      // RELAY_SUBDOMAIN is unset (the relay is not deployed yet): an account deletion then has no relay records to forget.
-      RELAY_URL: RELAY_SUBDOMAIN ? `https://spark-relay-${env === "prod" ? "prod" : "dev"}.${RELAY_SUBDOMAIN}.workers.dev` : "",
+      // Spark's relay (apps/relay): the Worker spark-relay-<env> under the account's workers.dev subdomain. Empty for prod
+      // until its relay is deployed: an account deletion then has no relay records to forget.
+      RELAY_URL: env === "prod" && !RELAY_PROD_LIVE ? "" : `https://spark-relay-${env === "prod" ? "prod" : "dev"}.${RELAY_SUBDOMAIN}.workers.dev`,
       // Spark's $20/month subscription (the Mac app's person-keyed plan).
       STRIPE_SPARK_PRICE_ID:
         env === "prod"

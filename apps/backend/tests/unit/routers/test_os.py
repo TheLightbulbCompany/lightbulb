@@ -569,6 +569,61 @@ async def test_account_delete_completes_when_the_posthog_delete_fails(users, clo
     assert gone == ["user_a"] * 2 and called == [{"distinct_ids": ["user_a"], "delete_events": True}] * 2
 
 
+def _quiet_delete(monkeypatch, clerk):
+    """DELETE /os/account with its stores stubbed (their own tests cover them) and `clerk` as the Clerk delete."""
+    from core.observability import spark_store
+    from core.services import clerk_admin, posthog_admin
+    from core.voice import os_voice
+
+    async def none(*_):
+        return []
+
+    monkeypatch.setattr(os_voice, "_active_sessions", none)
+    monkeypatch.setattr(os_voice, "delete_transcripts", lambda uid: none())
+    monkeypatch.setattr(spark_store, "_sweep", lambda uid: None)
+    monkeypatch.setattr(clerk_admin, "delete_user", clerk)
+    monkeypatch.setattr(posthog_admin, "delete_person", none)
+    monkeypatch.setattr(settings, "RELAY_SECRET", "s" * 64)
+    monkeypatch.setattr(settings, "RELAY_URL", "https://spark-relay-dev.example.workers.dev")
+
+
+async def test_delete_account_forgets_relay_user(users, clock, monkeypatch):
+    """The relay's device records and sockets go before the Clerk user (a relay failure leaves the account to retry)."""
+    import httpx
+    import respx
+
+    steps = []
+
+    async def clerk(uid):
+        steps.append("clerk")
+
+    def relay_answer(request):
+        steps.append(("relay", str(request.url), request.headers["X-Relay-Secret"]))
+        return httpx.Response(204)
+
+    _quiet_delete(monkeypatch, clerk)
+    await account()
+    with respx.mock(assert_all_called=False) as m:
+        m.route().mock(side_effect=relay_answer)
+        assert (await req("DELETE", "/os/account", A)).status_code == 204
+    assert steps == [("relay", "https://spark-relay-dev.example.workers.dev/internal/users/user_a", "s" * 64), "clerk"]
+
+
+async def test_delete_account_502_when_relay_fails(users, clock, monkeypatch):
+    import httpx
+    import respx
+
+    async def clerk(uid):
+        raise AssertionError("the Clerk user must stay until the relay has forgotten them")
+
+    _quiet_delete(monkeypatch, clerk)
+    await account()
+    with respx.mock(assert_all_called=False) as m:
+        m.route().mock(return_value=httpx.Response(500))
+        r = await req("DELETE", "/os/account", A)
+    assert r.status_code == 502 and r.json()["detail"] == "delete_failed"
+
+
 async def test_subscribing_during_the_trial_charges_at_once(users, clock, monkeypatch):
     """owner, 2026-11-28: no Stripe trial, even with free days and talking time left. A `trialing` subscription
     would never be limited by the trial's voice allowance."""

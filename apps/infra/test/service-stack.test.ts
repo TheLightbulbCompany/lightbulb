@@ -28,6 +28,8 @@ function buildServiceStack(environment: "dev" | "prod"): Template {
       posthogProjectApiKey: `lightbulb/${environment}/posthog_project_api_key`,
       paperclipServiceTokenKey: `lightbulb/${environment}/paperclip_service_token_key`,
       openaiApiKey: `lightbulb/${environment}/openai_api_key`,
+      apnsKey: `lightbulb/${environment}/apns_key`,
+      relaySecret: `lightbulb/${environment}/relay_secret`,
     },
     kmsKeyArn: kmsKey.keyArn,
     cluster: container.cluster,
@@ -63,12 +65,14 @@ describe("ServiceStack — the Spark backend", () => {
     const names = backendContainer(SERVICE_TEMPLATE_DEV).Secrets.map((s: any) => s.Name).sort();
     expect(names).toEqual(
       [
+        "APNS_KEY",
         "CLERK_ISSUER",
         "CLERK_SECRET_KEY",
         "CLERK_WEBHOOK_SECRET",
         "OPENAI_API_KEY",
         "PAPERCLIP_SERVICE_TOKEN_KEY",
         "POSTHOG_PROJECT_API_KEY",
+        "RELAY_SECRET",
         "STRIPE_SECRET_KEY",
         "STRIPE_WEBHOOK_SECRET",
       ].sort(),
@@ -88,10 +92,22 @@ describe("ServiceStack — the Spark backend", () => {
       "SPARK_MIN_VERSION_WINDOWS",
       "WEBHOOK_DEDUP_TABLE",
       "PUBLIC_API_BASE",
+      "APNS_TOPIC",
+      "RELAY_URL",
     ]) {
       expect(envNames).toContain(name);
     }
   });
+
+  test.each([["dev", SERVICE_TEMPLATE_DEV], ["prod", SERVICE_TEMPLATE_PROD]] as const)(
+    "%s: phone alerts go to the iPhone app's topic, and the relay URL is a workers.dev origin or empty until it is deployed",
+    (_env, template) => {
+      const env = backendContainer(template).Environment;
+      const value = (n: string) => env.find((e: any) => e.Name === n).Value;
+      expect(value("APNS_TOPIC")).toBe("co.isol8.mobile");
+      expect(value("RELAY_URL")).toMatch(new RegExp(`^(|https://spark-relay-${_env}\\.[a-z0-9-]+\\.workers\\.dev)$`));
+    },
+  );
 
   // Clerk: "explicitly set authorizedParties", the origins allowed to mint session tokens. The Windows app signs in from
   // its own page, served at <scheme>://renderer, so that origin is one of ours (the Mac's native tokens carry no origin).

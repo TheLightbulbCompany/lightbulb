@@ -228,7 +228,7 @@ describe('link/send', () => {
     const user = await two();
     const res = await api(user, 'POST', '/os/link/send', { from: A, to: B, env: 'x', notify: 'alert-1' });
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ detail: 'offline' });
+    expect(await res.json()).toEqual({ detail: 'offline', notified: false }); // B has no push token
   });
 
   it('link/send with a bad body → 422', async () => {

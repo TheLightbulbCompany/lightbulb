@@ -2,6 +2,7 @@
 // held with the Hibernation API. A frame goes only to a device row of this same object, so another user's device
 // cannot be reached by construction. No timers or alarms: they would keep the object from hibernating.
 import { DurableObject } from 'cloudflare:workers';
+import { handOff } from './alerts';
 import { CLOSE, type Device, DEVICES_MAX, FLOOD_MAX, type In, type LinkSend, parseOut, PING, PONG, SOCKET_MAX_AGE_MS, tooBig } from './wire';
 
 type Attachment = { device: string; kind: string; at: number }; // at = connect time, ms
@@ -113,10 +114,30 @@ export class UserRelay extends DurableObject<Env> {
     for (const s of this.ctx.getWebSockets(id)) this.shut(s, CLOSE.REMOVED, 'removed');
   }
 
-  linkSend(m: LinkSend): 'sent' | 'offline' | 'forbidden' {
+  async linkSend(m: LinkSend): Promise<'sent' | 'forbidden' | { notified: boolean }> {
     this.expire();
     if (!this.row(m.from) || !this.row(m.to)) return 'forbidden';
-    return this.deliver(m.from, m.to, m.env) ? 'sent' : 'offline';
+    if (this.deliver(m.from, m.to, m.env)) return 'sent';
+    return { notified: await this.alert(m.from, m.to, m.env, m.notify) };
+  }
+
+  /**
+   * `to` has no socket: when the sender asked for an alert (`notify`, its id) and `to` has a push token, hand it to
+   * the backend for Apple's push service. True when Apple took it; on "gone" the dead push token is cleared (unless
+   * the device registered a new one meanwhile).
+   */
+  private async alert(from: string, to: string, env: string, notify?: string): Promise<boolean> {
+    if (notify === undefined) return false;
+    const r = this.ctx.storage.sql
+      .exec<{ push_token: string | null; apns_env: string | null }>('SELECT push_token, apns_env FROM devices WHERE id = ?', to)
+      .toArray()[0];
+    if (!r?.push_token || !r.apns_env) return false;
+    const result = await handOff(this.env, { token: r.push_token, apnsEnv: r.apns_env, alertId: notify, env, from });
+    if (result === 'gone') {
+      this.ctx.storage.sql.exec('UPDATE devices SET push_token = NULL, apns_env = NULL WHERE id = ? AND push_token = ?', to, r.push_token);
+    }
+    if (result !== 'sent') this.log('alert', { device: to, result }); // ids and the result only
+    return result === 'sent';
   }
 
   /** Forget the user: every socket closed, every row gone (deleteAll is atomic for SQLite-backed objects). */
@@ -145,7 +166,7 @@ export class UserRelay extends DurableObject<Env> {
     return sent;
   }
 
-  webSocketMessage(ws: WebSocket, m: string | ArrayBuffer): void {
+  async webSocketMessage(ws: WebSocket, m: string | ArrayBuffer): Promise<void> {
     this.expire();
     if (ws.readyState !== WebSocket.OPEN) return; // just closed for its age: its frame is not sent
     const now = Date.now();
@@ -156,7 +177,9 @@ export class UserRelay extends DurableObject<Env> {
     const from = this.att(ws)?.device;
     const out = typeof m === 'string' ? parseOut(m) : undefined;
     if (!from || !out || out.to === from || !this.row(out.to)) return; // dropped: nothing is sent
-    if (!this.deliver(from, out.to, out.env)) this.tell([ws], { offline: out.to });
+    if (this.deliver(from, out.to, out.env)) return;
+    const notified = await this.alert(from, out.to, out.env, out.notify);
+    this.tell([ws], notified ? { offline: out.to, notified } : { offline: out.to });
   }
 
   private shut(ws: WebSocket, code: number, reason: string, size?: number) {

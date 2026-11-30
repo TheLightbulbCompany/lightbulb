@@ -229,10 +229,10 @@ async def delete_account(auth: AuthContext = Depends(get_human_session)) -> Resp
     """Delete the signed-in person's Spark account. Every step is idempotent, so a retry finishes a partial one:
     cancel their Spark subscription, close their open voice session at OpenAI, remove every `os_*` attribute from their
     users row except the `os_deleted_at` tombstone (a later account starts with no trial) and delete their saved
-    voice transcripts, then delete the
+    voice transcripts, forget their phones and computers at Spark's relay, then delete the
     Clerk user. Referrers keep what they earned. Ended voice-session rows
-    are keyed by session id and expire by TTL. A Stripe or Clerk failure is 502 `delete_failed`."""
-    from core.services import clerk_admin
+    are keyed by session id and expire by TTL. A Stripe, relay or Clerk failure is 502 `delete_failed`."""
+    from core.services import clerk_admin, relay
 
     uid = auth.user_id
     try:
@@ -251,8 +251,9 @@ async def delete_account(auth: AuthContext = Depends(get_human_session)) -> Resp
                 ExpressionAttributeNames=spark,
                 ExpressionAttributeValues={":now": _now()},
             )
+        await relay.forget_user(uid)  # before Clerk: a failure leaves the account for the app's retry
         await clerk_admin.delete_user(uid)
-    except Exception:  # noqa: BLE001  Stripe, Clerk or DynamoDB: the app retries
+    except Exception:  # noqa: BLE001  Stripe, relay, Clerk or DynamoDB: the app retries
         logger.warning("os account delete failed for %s", uid, exc_info=True)
         raise HTTPException(status_code=502, detail="delete_failed") from None
     await posthog_admin.delete_person(

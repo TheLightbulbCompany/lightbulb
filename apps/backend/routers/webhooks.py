@@ -16,7 +16,8 @@ fail-closed path is the only one that runs off a laptop.
 
   * ``user.created``  -> the users row only (a person is provisioned when they open the product)
   * ``user.deleted``  -> the person's Spark subscription is cancelled, their voice data forgotten
-    and their users row deleted (``os_billing.cancel_for_deleted_user``)
+    and their users row deleted (``os_billing.cancel_for_deleted_user``), and their devices forgotten at Spark's
+    relay (``relay.forget_user``)
   * anything else     -> acknowledged and ignored
 """
 
@@ -256,12 +257,13 @@ async def handle_clerk_webhook(request: Request):
         # Stripe first (raises before any Spark data is removed): a failure fails the event, so the
         # redelivery retries. Every step is idempotent and a no-op for a person who never used Spark.
         from core.repositories import user_repo
-        from core.services import posthog_admin
+        from core.services import posthog_admin, relay
         from core.services.os_billing import cancel_for_deleted_user
 
         try:
             await cancel_for_deleted_user(user_id)
             await user_repo.delete(user_id)
+            await relay.forget_user(user_id)  # the relay's device records and sockets
         except Exception:
             put_metric("clerk.webhook.user_deleted_wipe_failed")
             raise

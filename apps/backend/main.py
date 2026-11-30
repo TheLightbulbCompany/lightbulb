@@ -25,6 +25,7 @@ from routers import (
     os as os_router,
     os_autocomplete,
     os_billing as os_billing_router,
+    os_relay,
     webhooks,
 )
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -230,6 +231,7 @@ app.openapi = custom_openapi
 # Routes
 app.include_router(os_router.router, prefix="/api/v1/os", tags=["os"])
 app.include_router(os_billing_router.router, prefix="/api/v1/os", tags=["os"])
+app.include_router(os_relay.router, prefix="/api/v1/os", tags=["os"])  # the relay's push hand-off (relay secret)
 app.include_router(os_autocomplete.router, prefix="/api/v1/os", tags=["os"])  # 404 unless SPARK_AUTOCOMPLETE_ENABLED
 # Clerk webhook (user.deleted ends the person's Spark account)
 app.include_router(webhooks.router, prefix="/api/v1/webhooks", tags=["webhooks"])

@@ -81,7 +81,7 @@ Spark's routes are `routers/os.py` and `routers/os_billing.py`, mounted at `/api
   ends the session and, when `SPARK_TRANSCRIPTS_ENABLED` is set, saves the text transcript (never audio), kept 90
   days by TTL.
 - `POST /assist/complete` and `POST /assist/reach`: autocomplete (`routers/os_autocomplete.py`,
-  `core/services/autocomplete.py`). One model call each on the company OpenAI key; no text is logged or stored. Both
+  `core/services/autocomplete.py`). One model call each on the company OpenAI key; a suggestion the word check flags as naming an unsupported fact is then judged by a decision model (Jev) on Vercel AI Gateway (`AI_GATEWAY_API_KEY`, secret `lightbulb/{env}/ai_gateway_key`; without a `vck_` key it is dropped). No text is logged or stored. Both
   answer 404 unless `SPARK_AUTOCOMPLETE_ENABLED` (CDK: on in dev and prod; "0" is the kill switch), and share per-person daily ceilings
   (`SPARK_AUTOCOMPLETE_DAILY_MAX` requests, `SPARK_AUTOCOMPLETE_DAILY_CHARS` prompt characters). Using it starts the trial. Streaming would need the CloudFront path in `docs/spark-autocomplete-streaming.md`.
 - `GET /checkout` and `GET /portal`: Spark's billing links. They take no Clerk session; they carry a short-lived

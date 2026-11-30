@@ -28,6 +28,8 @@ export interface SecretNames {
   posthogProjectApiKey: string;
   /** Platform key for Spark's GPT-Live voice sessions. */
   openaiApiKey: string;
+  /** Vercel AI Gateway key: autocomplete's fact check (core/services/autocomplete.py `judge`). */
+  aiGatewayKey: string;
   /** HMAC key for Spark's signed checkout/portal links (core/services/service_token.py). */
   paperclipServiceTokenKey: string;
   /** Apple push key (JSON) for Spark's sealed phone alerts (core/services/apns.py). */
@@ -306,6 +308,7 @@ export class ServiceStack extends cdk.Stack {
       secret("POSTHOG_PROJECT_API_KEY", "ImportPosthogProjectApiKey", props.secretNames.posthogProjectApiKey),
       secret("PAPERCLIP_SERVICE_TOKEN_KEY", "ImportPaperclipServiceTokenKey", props.secretNames.paperclipServiceTokenKey),
       secret("OPENAI_API_KEY", "ImportOpenaiApiKey", props.secretNames.openaiApiKey),
+      secret("AI_GATEWAY_API_KEY", "ImportAiGatewayKey", props.secretNames.aiGatewayKey),
       secret("APNS_KEY", "ImportApnsKey", props.secretNames.apnsKey),
       secret("RELAY_SECRET", "ImportRelaySecret", props.secretNames.relaySecret),
     ]);

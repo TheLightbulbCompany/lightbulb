@@ -195,7 +195,7 @@ async def complete(request: Request, auth: AuthContext = Depends(get_human_sessi
     developer, user = ac.messages(req, kind)
     asked = time.monotonic()
     comp = await _ask(auth.user_id, now, developer, user, kind)
-    answer = ac.reply(req, kind, comp)
+    answer, judged = await ac.reply(req, kind, comp, ac._plain(user))
     _log(
         "complete",
         comp,
@@ -209,6 +209,9 @@ async def complete(request: Request, auth: AuthContext = Depends(get_human_sessi
         reason=answer.get("reason"),
         source=(answer.get("source") or {}).get("kind"),
         cache_fields=int(comp.cache_fields),  # one of the fixed labels in `ac.SOURCES`, or None
+        judge_flagged=judged.flagged,
+        judge_kept=judged.kept,
+        judge_failed=judged.failed,
         **ac.context_counts(req),
     )
     return answer

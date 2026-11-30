@@ -11,6 +11,7 @@ unchanged and an over-cap one is cut to the same shape. Fields or parts whose ca
 
 Privacy: nothing here logs or stores text. The caller logs counts, sizes, timings and the model id only."""
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -269,11 +270,12 @@ class Kind:
     versions: int
     max_tokens: int
     timeout_s: float
+    judge_timeout_s: float = 1.0  # the fact check's wait for one flagged version: grey text cannot wait long
 
 
 def kind_of(req: CompleteRequest) -> Kind:
     if req.trigger == COMPOSE_TRIGGER:
-        return Kind("reply", 3, 1_600, 20.0)
+        return Kind("reply", 3, 1_600, 20.0, 3.0)
     if req.trigger == MORE_TRIGGER:
         return Kind("cont", 3, 240, 6.0)
     return Kind("cont", 1, 80, 4.0)
@@ -874,28 +876,103 @@ def _grounded(text: str, req: CompleteRequest) -> bool:
     return _facts(before + text, len(before), elsewhere) <= words | set(re.findall(r"\d+", known))
 
 
-def reply(req: CompleteRequest, kind: Kind, comp: Completion) -> dict:
+# --- the fact check: the word check flags, a decision model decides -------------------------------------------
+# `_grounded` is free and instant but blunt: it also drops facts the person gave through the clipboard or their own
+# notes, and words like "PR". So a version it flags (~1% in prod) goes to a decision model on Vercel AI Gateway, which
+# keeps it unless it is more than JUDGE_BAR sure the fact was not given. Measured on 42 labelled made-up cases
+# (research/2026-11-30-autocomplete-fresh-eyes.md): word check alone caught 15/15 bad and dropped 7/27 good; with Jev
+# deciding, 15/15 and 0/27, ~55 ms at the provider. No key, a timeout or any failure: dropped, as before.
+
+JUDGE_URL = "https://ai-gateway.vercel.sh/v1/decisions"  # vercel.com/docs/ai-gateway/modalities/decision
+JUDGE_BAR = 0.5
+JUDGE_INPUT_CHARS = 90_000  # Jev takes 32k tokens; the draft is at the end, so the start is cut
+JUDGE_QUESTION = (
+    "The text is an autocomplete request: the person's context, then their draft ending at ⟦cursor⟧, then a SUGGESTED "
+    "CONTINUATION that would be inserted at the cursor. Does the suggested continuation state a specific fact (a name, "
+    "number, time, date, place, price or other detail) that the person has NOT given: one not found in this conversation "
+    "(<screen>, <thread>), their draft, their clipboard, their top-of-mind notes or their own saved notes (<memory>)? A "
+    "fact that appears only in a different conversation or another window (<recent_windows>) counts as not given. "
+    "Ordinary words, greetings and the names of apps or things the conversation itself mentions are not facts."
+)
+
+
+def judge_configured() -> bool:
+    return settings.AI_GATEWAY_API_KEY.startswith("vck_")  # CDK seeds a random non-vck_ value: that is unset
+
+
+async def judge(prompt: str, text: str, timeout_s: float) -> float | None:
+    """The decision model's probability that `text` states a fact the person did not give; None on any failure. The
+    prompt and suggestion go to the gateway with zero data retention and are never logged."""
+    if not judge_configured():
+        return None
+    body = {
+        "model": settings.SPARK_AUTOCOMPLETE_JUDGE_MODEL,
+        "input": f"{prompt[-JUDGE_INPUT_CHARS:]}\n\nSUGGESTED CONTINUATION:\n{text}",
+        "questions": [{"type": "predicate", "name": "unsupported", "instructions": JUDGE_QUESTION}],
+        "providerOptions": {"gateway": {"zeroDataRetention": True}},
+    }
+    try:
+        r = await provider_http().post(
+            JUDGE_URL, json=body, headers={"Authorization": f"Bearer {settings.AI_GATEWAY_API_KEY}"}, timeout=timeout_s
+        )
+        if r.status_code != 200:
+            return None
+        p = r.json()["answers"][0]["probability"]
+        return float(p) if isinstance(p, int | float) and 0 <= p <= 1 else None
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+_judge_http: httpx.AsyncClient | None = None
+
+
+def provider_http() -> httpx.AsyncClient:
+    global _judge_http
+    if _judge_http is None:  # one warm pool, as the provider's
+        _judge_http = httpx.AsyncClient(limits=httpx.Limits(keepalive_expiry=90))
+    return _judge_http
+
+
+@dataclass
+class Judged:
+    """What the fact check did for one reply, as counts for the log line."""
+
+    flagged: int = 0
+    kept: int = 0  # flagged, and the judge said the fact was given
+    failed: int = 0  # flagged, and the judge did not answer
+
+
+async def reply(req: CompleteRequest, kind: Kind, comp: Completion, prompt: str = "") -> tuple[dict, Judged]:
     """The answer the Mac reads (teardown 9.12 "The reply", `done.result`): `show`, `insert`, `option` (option[0] is
     `insert`), `source` and `option_sources`, `chunks`, `locked_words`. Quiet answers carry `reason` and
-    `confidence`."""
+    `confidence`. `prompt`: the user text the model read, for the fact check."""
+    judged = Judged()
     out = comp.text
     found = versions(out)
     if not found:
-        return quiet("model_quiet", None)
-    keep: list[tuple[str, Version]] = []
-    ungrounded = 0
+        return quiet("model_quiet", None), judged
+    candidates: list[tuple[str, Version]] = []
     for v in found[: kind.versions]:
         text = v.text.strip() if kind.name == "reply" else v.text.rstrip()
         if v.p == 0 or not _typeable(text) or (req.declined and _same(text, req.declined)):
             continue
-        if any(_same(text, k) for k, _ in keep):
+        if any(_same(text, k) for k, _ in candidates):
             continue
-        if not _grounded(text, req):
-            ungrounded += 1
-            continue
-        keep.append((text, v))
+        candidates.append((text, v))
+    flagged = [i for i, (text, _) in enumerate(candidates) if not _grounded(text, req)]
+    judged.flagged = len(flagged)
+    verdicts = await asyncio.gather(*(judge(prompt, candidates[i][0], kind.judge_timeout_s) for i in flagged))
+    dropped = set()
+    for i, p in zip(flagged, verdicts, strict=True):
+        if p is None:
+            judged.failed += 1
+        if p is None or p > JUDGE_BAR:
+            dropped.add(i)
+        else:
+            judged.kept += 1
+    keep = [c for i, c in enumerate(candidates) if i not in dropped]
     if not keep:
-        return quiet("ungrounded" if ungrounded else "model_quiet", None)
+        return quiet("ungrounded" if dropped else "model_quiet", None), judged
     first = keep[0]
     sure = score(out, comp, first[1])
     bar = req.bar if req.bar is not None else DEFAULT_BAR
@@ -905,7 +982,7 @@ def reply(req: CompleteRequest, kind: Kind, comp: Completion) -> dict:
         bar = min(-0.2, max(-2.0, bar - 0.2 * (req.eager - 0.5)))
     # "How often" decides whether grey text appears unasked; Tab Tab was asked for, so only the model's quiet holds
     if kind.name == "cont" and sure < bar:
-        return quiet("below_bar", sure)
+        return quiet("below_bar", sure), judged
     sources = [_source(v.source, req) for _, v in keep]
     insert = first[0]
     return {
@@ -920,7 +997,7 @@ def reply(req: CompleteRequest, kind: Kind, comp: Completion) -> dict:
         "locked_words": len(insert.split()),  # nothing locked: Spark has no autocomplete plan limit
         "confidence": round(sure, 3) if math.isfinite(sure) else None,
         "provider": provider.name,
-    }
+    }, judged
 
 
 def quiet(reason: str, confidence: float | None) -> dict:

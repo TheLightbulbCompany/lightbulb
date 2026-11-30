@@ -1,40 +1,30 @@
+import fs from "node:fs";
+import path from "node:path";
+
 import Link from "next/link";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import { Logo } from "@/components/Logo";
 import { BackButton } from "@/components/legal/BackButton";
-import { TermlyEmbed } from "@/components/legal/TermlyEmbed";
 
-type LegalDocumentProps = {
-  dataId: string;
-};
+export type LegalSlug =
+  | "privacy"
+  | "terms"
+  | "eula"
+  | "disclaimer"
+  | "acceptable-use"
+  | "accessibility"
+  | "cookies";
 
-/**
- * The published policy's HTML, fetched on the server so the text is in the page
- * a crawler or a reviewer's bot receives. Termly's browser embed injects an
- * iframe after load: bots saw an empty page (Google's OAuth verification failed
- * on "insufficient content") and the iframe rendered blank after the domain
- * move. null on any failure, and the caller falls back to that embed.
- */
-async function fetchPolicyHtml(dataId: string): Promise<string | null> {
-  try {
-    const res = await fetch(`https://app.termly.io/api/v1/policies/${dataId}/content`, {
-      next: { revalidate: 3600 },
-    });
-    if (!res.ok) return null;
-    const { content } = (await res.json()) as { content?: unknown };
-    return typeof content === "string" && content.length > 0 ? content : null;
-  } catch {
-    return null;
-  }
+/** The policy's Markdown, read at build time from `src/content/legal`. The literal
+ * prefix keeps Turbopack's file tracing scoped to that folder. */
+export function readPolicy(slug: LegalSlug): string {
+  return fs.readFileSync(path.join(process.cwd(), "src/content/legal", `${slug}.md`), "utf8");
 }
 
-/**
- * Shared chrome for Termly-hosted legal pages. Mirrors the layout of the
- * hand-written legal pages (topbar + divider + content + footer). Termly
- * renders the document's own title, so we intentionally omit an <h1> here.
- */
-export async function LegalDocument({ dataId }: LegalDocumentProps) {
-  const html = await fetchPolicyHtml(dataId);
+/** A legal page: the policy text, rendered on the server, inside the legal-page chrome. */
+export function LegalDocument({ slug }: { slug: LegalSlug }) {
   return (
     <div className="legal-page">
       <header className="legal-topbar">
@@ -45,7 +35,7 @@ export async function LegalDocument({ dataId }: LegalDocumentProps) {
       <hr className="legal-divider" />
 
       <main className="legal-content">
-        {html ? <div dangerouslySetInnerHTML={{ __html: html }} /> : <TermlyEmbed dataId={dataId} />}
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{readPolicy(slug)}</ReactMarkdown>
       </main>
 
       <footer className="legal-footer">

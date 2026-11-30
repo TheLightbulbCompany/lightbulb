@@ -10,5 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function PrivacyPage() {
-  return <LegalDocument dataId="906a65b7-d5af-402a-8b3b-9c82ffef2a86" />;
+  return <LegalDocument slug="privacy" />;
 }

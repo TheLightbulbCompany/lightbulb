@@ -10,5 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function CookiesPage() {
-  return <LegalDocument dataId="bec2e1d1-20d9-4929-95f2-a14baed522a5" />;
+  return <LegalDocument slug="cookies" />;
 }

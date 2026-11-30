@@ -10,5 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function AcceptableUsePage() {
-  return <LegalDocument dataId="03a43af0-03a1-4e9b-83ed-fdd27354bb25" />;
+  return <LegalDocument slug="acceptable-use" />;
 }

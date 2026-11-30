@@ -64,6 +64,7 @@ class AccountResponse(BaseModel):
     inviteBonusDays: int = 0
     nextChargeAt: int | None = None
     trialVoiceLeftS: int | None = None  # the trial's talking time left; only while `status` is "trial"
+    team: bool = False  # SPARK_INTERNAL_USER_IDS or a platform admin (settings.spark_internal_user_ids)
 
 
 class ConfigResponse(BaseModel):
@@ -217,6 +218,7 @@ async def get_account(auth: AuthContext = Depends(get_human_session)) -> Account
         checkoutUrl=checkout_url,
         portalUrl=portal_url,
         inviteBonusDays=int(row.get("os_invite_bonus_days", 0)),
+        team=auth.user_id in settings.spark_internal_user_ids,
         nextChargeAt=int(n)
         if row.get("os_subscription_status") in os_billing.LIVE and (n := row.get("os_next_charge_at"))
         else None,

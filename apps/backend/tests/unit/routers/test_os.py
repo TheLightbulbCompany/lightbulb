@@ -84,6 +84,7 @@ async def test_first_account_read_starts_a_seven_day_trial(users, clock):
         "inviteBonusDays": 0,
         "nextChargeAt": None,
         "trialVoiceLeftS": 120 * 60,
+        "team": False,
     }
 
 
@@ -117,6 +118,14 @@ async def test_a_team_account_is_never_asked_to_pay(users, clock, monkeypatch, s
     a, b = await account(A), await account(B)
     assert a["status"] == "active" and b["status"] == "ended"
     assert a["nextChargeAt"] is None and a["portalUrl"] is None
+
+
+@pytest.mark.parametrize("setting", ["SPARK_INTERNAL_USER_IDS", "PLATFORM_ADMIN_USER_IDS"])
+async def test_account_says_whether_it_is_the_team(users, clock, monkeypatch, setting):
+    """`team`: the same list as above, so the apps can show team-only pages (Spark Mac's Phones, until verified)."""
+    monkeypatch.setattr(settings, setting, "user_a")
+    assert (await account(A))["team"] is True
+    assert (await account(B))["team"] is False
 
 
 @pytest.mark.parametrize("token", ["oauth", "template"])

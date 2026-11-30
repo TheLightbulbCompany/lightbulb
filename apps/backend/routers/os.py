@@ -749,7 +749,7 @@ async def post_channel(body: Any = Body(None), auth: AuthContext = Depends(get_h
     return Response(status_code=204)
 
 
-# --- POST /os/log: typed lines and a task's work log, for the Spark store -----------------------------------
+# --- POST /os/log: typed lines, a task's work log and autocomplete records, for the Spark store ---------------
 
 LOG_MAX_BYTES = 512_000
 _LOG_PER_USER = RateBucket(10)  # a session posts once per task; a busy one a few times a minute
@@ -765,7 +765,10 @@ async def _store_log(user_id: str, install_id: str, body: dict, meta: dict) -> N
         scope = "all" if settings.SPARK_WORKLOG_SCOPE == "all" else "problem"
         now_us = time.time_ns() // 1000
         turns, steps = await run_in_thread(spark_store.log_rows, user_id, install_id, body, scope, now_us, meta)
-        await spark_store.put(user_id, spark_traces.to_otlp(turns, steps), checked_at)  # one object per upload
+        suggestions = await run_in_thread(spark_store.suggestion_rows, user_id, install_id, body, now_us, meta)
+        await spark_store.put(
+            user_id, spark_traces.to_otlp(turns, steps, suggestions), checked_at
+        )  # one object per upload
     except Exception as e:  # noqa: BLE001
         logger.warning("os log not stored: %s", type(e).__name__)
 
@@ -774,8 +777,8 @@ async def _store_log(user_id: str, install_id: str, body: dict, meta: dict) -> N
 async def post_log(
     request: Request, background: BackgroundTasks, auth: AuthContext = Depends(get_human_session)
 ) -> Response:
-    """Typed lines and a settled task's work log, from the app, for the Spark store. Signed in only. Before the
-    204 only cheap work runs: the capped read (413 over LOG_MAX_BYTES), JSON and `installId` (400), the flag and
+    """Typed lines, a settled task's work log and a batch of autocomplete records (`suggestions`), from the app, for
+    the Spark store. Signed in only. Before the 204 only cheap work runs: the capped read (413 over LOG_MAX_BYTES), JSON and `installId` (400), the flag and
     the rate limit. Everything else runs after it (`_store_log`). Any well-formed body is 204, stored or dropped
     (flag off, opted out, rate limited, a bad part). The user is the caller, never the body.
     `sessionId` and `task.id` are untrusted labels, checked for shape only and not verified to belong to the

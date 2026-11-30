@@ -170,8 +170,36 @@ def _turn_span(r: dict, trace: str) -> dict:
     return s
 
 
+def _suggestion_span(r: dict, trace: str) -> dict:
+    """One autocomplete suggestion: the prompt the model read in, its versions out, what the person did."""
+    s = _span(trace, _id(8, "suggestion", r["user_id"], r["row_id"]), None, f"chat {r['model']}", CLIENT, r["ts"], None)
+    s["attributes"] = _attrs(
+        gen_ai__operation__name="chat",
+        gen_ai__request__model=r["model"],
+        gen_ai__input__messages=_message("user", r["prompt"]) if r["prompt"] else None,
+        gen_ai__output__messages=[m for o in r["options"] for m in _message("assistant", o)] or None,
+        spark__row_id=r["row_id"],
+        spark__suggestion__id=r["suggestion_id"],
+        spark__suggestion__kind=r["kind"],
+        spark__suggestion__trigger=r["trigger"],
+        spark__suggestion__shown=r["shown"],
+        spark__suggestion__reason=r["reason"],
+        spark__suggestion__source=r["source"],
+        spark__suggestion__confidence=r["confidence"],
+        spark__suggestion__accepted=r["accepted"],
+        spark__suggestion__declined=r["declined"],
+        spark__app_class=r["app_class"],
+        spark__site_class=r["site_class"],
+    )
+    s["status"] = {"code": UNSET}
+    return s
+
+
 def _trace_id(r: dict) -> str:
-    """One trace per task; a turn with no task shares its session's trace; with neither, its own."""
+    """One trace per task; a turn with no task shares its session's trace; with neither, its own. The suggestions of
+    one upload share one trace."""
+    if r.get("batch"):
+        return _id(16, "suggestions", r["user_id"], r["batch"])
     if r.get("task_id"):
         return _id(16, "trace", r["user_id"], r["task_id"])
     if r.get("session_id"):
@@ -179,12 +207,12 @@ def _trace_id(r: dict) -> str:
     return _id(16, "row", r["user_id"], r["row_id"])
 
 
-def to_otlp(turns: list[dict], steps: list[dict]) -> list[dict]:
+def to_otlp(turns: list[dict], steps: list[dict], suggestions: list[dict] = ()) -> list[dict]:
     """The rows as OTLP/JSON trace exports, one per trace (so one JSONL line each). `steps` are `log_rows`' task rows
     (step 0 is the task itself); `turns` are its typed lines or a voice session's turns. The person is the rows' own
     `user_id`, which the server set, never the app."""
     grouped: dict[str, dict[tuple, list[dict]]] = {}
-    for rows, build in ((turns, _turn_span), (steps, None)):
+    for rows, build in ((turns, _turn_span), (steps, None), (suggestions, _suggestion_span)):
         for r in rows:
             trace = _trace_id(r)
             span = build(r, trace) if build else (_task_span if r["step_no"] == 0 else _step_span)(r, trace)

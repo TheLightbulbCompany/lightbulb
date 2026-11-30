@@ -286,10 +286,10 @@ async def test_a_suggestion_has_the_opsis_reply_shape(on):
 
 
 async def test_compose_writes_three_versions_and_option_0_is_insert(on):
-    on.text = "#70 thread\nYes, Tuesday at 3 works.\n#50 thread\nNot this week, sorry.\n#30 screen\nWhich Tuesday?"
+    on.text = "#70 thread\nYes, Tuesday works.\n#50 thread\nNot this week, sorry.\n#30 screen\nWhich Tuesday?"
     a = (await post(body=BODY | {"trigger": "summon", "before": ""})).json()
-    assert a["kind"] == "reply" and a["insert"] == "Yes, Tuesday at 3 works."
-    assert a["option"] == ["Yes, Tuesday at 3 works.", "Not this week, sorry.", "Which Tuesday?"]
+    assert a["kind"] == "reply" and a["insert"] == "Yes, Tuesday works."
+    assert a["option"] == ["Yes, Tuesday works.", "Not this week, sorry.", "Which Tuesday?"]
     assert a["option"][0] == a["insert"]
     assert a["option_sources"] == [{"kind": "thread"}, {"kind": "thread"}, {"kind": "screen"}]
     assert "Write exactly 3 versions" in on.calls[0]["developer"]
@@ -629,7 +629,7 @@ async def test_the_log_counts_notes_that_reach_the_prompt(on, caplog):
     ],
 )
 async def test_a_note_can_be_the_source(on, notes, source):
-    on.text = "#80 work\n Sure, the budget is 40k."
+    on.text = "#80 work\n Sure, the budget is fine."
     a = (await post(body=BODY | {"recent_work": notes})).json()
     assert a["source"] == source and a["option_sources"] == [source]
 
@@ -934,3 +934,41 @@ async def test_both_prompts_say_a_conversation_is_a_reply_to_the_other_person(on
     developer = on.calls[0]["developer"]
     assert "the person is replying to the latest message from the other person" in developer
     assert "<thread> names who they are writing to" in developer
+
+
+# --- the grounding check ("Check the draft: grounded", teardown Inspect panel) -----------------------------------
+
+DINNER = {
+    "before": "",
+    "trigger": "summon",
+    "screen_structured": "[Them:]\nWant to get dinner Saturday?\n⟦field⟧",
+    "conversation": {"kind": "dm", "header": "Riley Tan", "recipients": []},
+    "last_is_mine": False,
+    "recent_flow": [{"app_id": "Messages", "title": "Jordan", "ago_s": 60, "text": "Sam is coming at 7:30 to Lucia's"}],
+    "mind": [{"text": "Gym on Sunday at 9"}],
+}
+
+
+async def test_a_version_naming_a_person_or_time_from_elsewhere_is_dropped(on):
+    # The "Sam's coming too" case (research 2026-11-29 section 5): Sam and 7:30 are only in another conversation.
+    on.text = "#70 thread\nYes! Sam's coming too.\n#50 thread\nSure, what time?\n#30 flow\nOnly after 7:30."
+    a = (await post(body=DINNER)).json()
+    assert a["option"] == ["Sure, what time?"] and a["insert"] == "Sure, what time?"
+
+
+async def test_names_and_numbers_from_the_screen_conversation_draft_or_mind_are_kept(on):
+    on.text = "#70 thread\nSaturday works, Riley! Not Sunday at 9 though.\n#50 message\nHi Riley, I'd love to."
+    a = (await post(body=DINNER)).json()
+    assert a["option"] == ["Saturday works, Riley! Not Sunday at 9 though.", "Hi Riley, I'd love to."]
+
+
+async def test_grey_text_mid_sentence_is_checked_too(on):
+    on.text = "#90 message\n and Sam can come at 8."
+    a = (await post(body=DINNER | {"trigger": None, "before": "Yes, I'm in"})).json()
+    assert a["show"] is False and a["reason"] == "ungrounded"
+
+
+async def test_every_version_ungrounded_is_quiet_ungrounded(on):
+    on.text = "#70 thread\nYes! Sam's coming too.\n#50 flow\nSee you at Lucia's."
+    a = (await post(body=DINNER)).json()
+    assert a["show"] is False and a["reason"] == "ungrounded" and "insert" not in a

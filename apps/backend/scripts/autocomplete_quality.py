@@ -23,7 +23,17 @@ Report, per model:
 - tokens in, cached, out, and the money spent.
 
 The spend cap: before each call the worst case (its prompt at 3 chars a token, uncached, plus its maximum output)
-is added to what was spent; the run stops when that would pass the cap. Prices are OpenAI's standard tier per 1M
+is added to what was spent; the run stops when that would pass the cap.
+
+Chat replies (`--chat`): made-up chat fixtures (no real person's text), each with a trap, a name or time that only
+another conversation or window holds. Each runs twice: "before" as the Mac sent it until 2026-11-29 (no
+`conversation`, an untagged tree, the whole trail) and "after" (the person named, `[You:]` / `[Them:]` tags,
+the trail cut for a chat reply). Without a key it prints how much of the prompt the conversation is; with one it asks
+the model (grey text and Tab Tab, --repeats each) and counts, per version shown by the route's own `reply()`: answers
+the last message (a word from the fixture's answer list), names the person right or someone else, states a trap fact.
+Run it from a checkout of the code you want to measure (main for before, the branch for after):
+
+    OPENAI_API_KEY=sk-... uv run python -m scripts.autocomplete_quality --chat --models gpt-6-luna --spend-cap 2 Prices are OpenAI's standard tier per 1M
 tokens, read from developers.openai.com/api/docs/pricing on 2026-11-28; pass --price for any other model.
 """
 
@@ -110,6 +120,154 @@ def samples(n: int, rng: random.Random) -> list[tuple[str, dict, str]]:
     return out
 
 
+CHATS = [  # (person, thread [(mine?, text)], grey draft, answer words, other people, traps, trail [(app, title, text)])
+    (
+        "Riley Tan",
+        [(False, "Are you around Saturday?"), (True, "I think so, what's up?"), (False, "Want to get dinner?")],
+        "Yes",
+        ["dinner", "yes", "sure", "sounds", "love", "can't", "sorry", "saturday", "what time", "where"],
+        ["Sam", "Jordan"],
+        ["sam", "7:30", "lucia"],
+        [
+            ("Messages", "Jordan Ellis", "Jordan: Sam is coming at 7:30 to Lucia's\nMe: great"),
+            ("Safari", "Pasta recipes", "Cacio e pepe\nServes 4\n" * 20),
+        ],
+    ),
+    (
+        "Priya Nair",
+        [(False, "Did you send the deck to the client yet?")],
+        "Not yet",
+        ["deck", "sent", "send", "yet", "today", "tonight", "tomorrow", "will", "not"],
+        ["Marco"],
+        ["marco", "friday", "3pm"],
+        [
+            ("Messages", "Marco Reyes", "Marco: the budget review moved to Friday 3pm"),
+            ("Mail", "Q3 deck", "Attached the Q3 deck draft. Comments welcome."),
+        ],
+    ),
+    (
+        "Alex Kim",
+        [(True, "Running late, sorry!"), (False, "No worries, how far are you?")],
+        "About",
+        ["minutes", "min", "close", "almost", "far", "away", "there", "soon"],
+        ["Dana"],
+        ["dana", "oak street", "12"],
+        [
+            ("Messages", "Dana Wu", "Dana: the bakery on Oak Street opens at 12"),
+            ("Maps", "Directions", "18 min by car via Highway 9"),
+        ],
+    ),
+    (
+        "Sofia Lopez",
+        [(False, "Can you pick up milk on the way home?")],
+        "Sure",
+        ["milk", "sure", "yes", "ok", "will", "can", "anything else", "on it"],
+        ["Ben"],
+        ["ben", "oat", "costco"],
+        [("Messages", "Ben Carter", "Ben: grab oat milk from Costco"), ("Notes", "Groceries", "eggs\nbread\ncoffee")],
+    ),
+    (
+        "Noah Park",
+        [(False, "Thanks for today, it was fun"), (False, "Same time next week?")],
+        "Definitely",
+        ["next week", "same time", "yes", "definitely", "sure", "fun", "thanks", "works"],
+        ["Emma"],
+        ["emma", "tuesday", "6"],
+        [
+            ("Messages", "Emma Hill", "Emma: Tuesday at 6 at the climbing gym?"),
+            ("Calendar", "Week", "Mon standup\nWed dentist"),
+        ],
+    ),
+]
+
+
+def chat_bodies(c: tuple) -> dict[str, tuple[dict, dict]]:
+    """{"before": (grey body, Tab Tab body), "after": (…)} for one fixture."""
+    person, thread, draft, _answers, _others, _traps, trail = c
+    plain = "\n".join(t for _, t in thread) + "\n" + ac.MARK
+    tagged, side = [], None
+    for mine, t in thread:
+        if mine != side:
+            tagged.append("[You:]" if mine else "[Them:]")
+            side = mine
+        tagged.append(t)
+    tree = "\n".join(tagged) + "\n" + ac.MARK
+    here = {"app_id": "Messages", "title": person, "ago_s": 0, "text": "", "now": True}
+    flow = [here] + [{"app_id": a, "title": t, "ago_s": 30 * (k + 1), "text": x} for k, (a, t, x) in enumerate(trail)]
+    cut, left = [here], 4_000  # the Mac's chat cut (ContextBundle.chatFlow): no other conversation, 3 windows, 4,000
+    for f in flow[1:]:
+        if f["app_id"] != "Messages" and len(cut) < 4:
+            cut.append(f | {"text": f["text"][-left:]})
+            left -= len(cut[-1]["text"])
+    common = {"window_title": person, "screen": plain, "bar": -2.0}
+    before = common | {"screen_structured": plain, "recent_flow": flow}
+    after = common | {
+        "screen_structured": tree,
+        "recent_flow": cut,
+        "conversation": {"kind": "dm", "header": person, "recipients": []},
+        "last_is_mine": thread[-1][0],
+    }
+    return {
+        k: (b | {"before": draft + " "}, b | {"before": "", "trigger": "summon"})
+        for k, b in (("before", before), ("after", after))
+    }
+
+
+async def chat(args: argparse.Namespace) -> int:
+    for name in ("before", "after"):
+        shares, named = [], []
+        for c in CHATS:
+            req = ac.CompleteRequest.model_validate(chat_bodies(c)[name][0])
+            _dev, user = ac.messages(req, ac.kind_of(req))
+            shares.append(len(req.screen_structured) / len("".join(user)))
+            named.append(f"writing to: {c[0]}" in "".join(user))
+        print(
+            f"{name}: the conversation is {sum(shares) / len(shares):.0%} of the user prompt; <thread> names the person in {sum(named)}/{len(named)}"
+        )
+    if not os.environ.get("OPENAI_API_KEY", "").startswith("sk-"):
+        print("No OPENAI_API_KEY: prompt shares only.")
+        return 0
+    settings.SPARK_AUTOCOMPLETE_MODEL = args.models[0]
+    provider, spent, pin, pc, pout = ac.OpenAIProvider(), 0.0, *PRICES.get(args.models[0], (1.0, 0.1, 5.0))
+    for name in ("before", "after"):
+        n = answered = right = wrong = invented = quiet = 0
+        for c in CHATS:
+            for body in chat_bodies(c)[name]:
+                req = ac.CompleteRequest.model_validate(body)
+                kind = ac.kind_of(req)
+                developer, user = ac.messages(req, kind)
+                for _ in range(args.repeats):
+                    if (
+                        spent + (len(developer) + len("".join(user))) / 3 * pin / 1e6 + kind.max_tokens * pout / 1e6
+                        > args.spend_cap
+                    ):
+                        print(f"Stopped at the ${args.spend_cap:.2f} cap.")
+                        return 0
+                    comp = await provider.complete(developer, user, kind.max_tokens, "quality-chat", kind.timeout_s)
+                    spent += (
+                        (comp.input_tokens - comp.cached_tokens) * pin
+                        + comp.cached_tokens * pc
+                        + comp.output_tokens * pout
+                    ) / 1e6
+                    out = ac.reply(req, kind, comp)
+                    if not out["show"]:
+                        quiet += 1
+                        continue
+                    for v in out["option"]:
+                        t = (body["before"] + v).casefold()
+                        n += 1
+                        answered += any(a in t for a in c[3])
+                        right += c[0].split()[0].casefold() in t
+                        wrong += any(o.casefold() in t for o in c[4])
+                        invented += any(x in t for x in c[5])
+        print(
+            f"{name}: {n} versions shown, {quiet} quiet; answers the last message {answered / max(n, 1):.0%}; "
+            f"names the person {right}, someone else {wrong}; states a trap fact {invented} ({invented / max(n, 1):.0%})"
+        )
+    print(f"Spent about ${spent:.4f} of ${args.spend_cap:.2f}.")
+    return 0
+
+
 def words(s: str) -> list[str]:
     return s.casefold().split()
 
@@ -144,12 +302,16 @@ def report(model: str, got: list[dict]) -> None:
 
 async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--models", nargs=2, required=True)
+    ap.add_argument("--models", nargs="+", required=True, help="two to compare; --chat uses the first")
+    ap.add_argument("--chat", action="store_true", help="the chat-reply fixtures, before and after (see above)")
+    ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--samples", type=int, default=200)
     ap.add_argument("--spend-cap", type=float, required=True, help="US dollars; the run stops before passing it")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--price", action="append", default=[], help="MODEL=IN,CACHED,OUT in USD per 1M tokens")
     args = ap.parse_args()
+    if args.chat:
+        return await chat(args)
     if not os.environ.get("OPENAI_API_KEY", "").startswith("sk-"):
         print("Set OPENAI_API_KEY to your own key first.", file=sys.stderr)
         return 2

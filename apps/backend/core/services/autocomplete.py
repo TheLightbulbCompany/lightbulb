@@ -797,6 +797,54 @@ def chunks(s: str) -> list[int]:
     return [utf16_len(s[a:b]) for a, b in zip(cuts, cuts[1:], strict=False) if b > a]
 
 
+_WORD = re.compile(r"\w+(?:['’]\w+)*")
+_SENTENCE_END = re.compile(r"(?:^|[.!?\n])[\s\"'“‘(]*$")
+
+
+def _facts(text: str, start: int, elsewhere: set[str] | None = None) -> set[str]:
+    """The names and digit runs text[start:] states, case-folded, a trailing 's dropped. A name is a capitalised
+    word other than "I": always mid-sentence; at a sentence start only when it is in `elsewhere` (a word that could
+    open any sentence, "Sure", is not a fact). ponytail: a capitalised word mid-sentence counts as a name; "OK" there
+    is checked too, which only ever drops a version."""
+    out = set()
+    for m in _WORD.finditer(text, start):
+        w = re.sub(r"['’]s$", "", m[0])
+        if any(c.isdigit() for c in w):
+            out |= set(re.findall(r"\d+", w))
+        elif w[0].isupper() and re.split(r"['’]", w)[0] != "I":
+            if not _SENTENCE_END.search(text[: m.start()]) or w.casefold() in (elsewhere or set()):
+                out.add(w.casefold())
+    return out
+
+
+def _grounded(text: str, req: CompleteRequest) -> bool:
+    """Opsis's "Check the draft: grounded" step in its simplest form (teardown, Inspect panel): every name and number
+    a version states is in the draft, the screen, the conversation or top of mind, never only in other windows,
+    memory, notes or the clipboard. A sentence-initial word counts as a name when one of those uses it as a name.
+    ponytail: "a name" is a casing guess, no name list; upgrade to a named-entity pass if it drops good versions."""
+    before = req.before or ""
+    c = req.conversation
+    known = " ".join(
+        [before, req.after or "", req.screen or "", req.screen_structured or "", *(m.text for m in req.mind)]
+        + ([c.header or "", *c.recipients] if c else [])
+    )
+    other = [*(m.text for m in (*req.memory, *req.local_memory)), *(v.text for v in req.voice), *req.style]
+    other += [t for f in req.recent_flow for t in (f.text, f.structured, f.title or "", *(e.text for e in f.earlier))]
+    other += [w.text if isinstance(w, RecentWork) else w for w in req.recent_work]
+    other += [req.clipboard.text] if req.clipboard else []
+    # names used elsewhere: capitalised mid-sentence, or capitalised and never written in lower case there
+    seen = [re.sub(r"['’]s$", "", w) for w in _WORD.findall(" ".join([known, *other]))]
+    lower = {w for w in seen if w.islower()}
+    elsewhere = set().union(*(_facts(t, 0) for t in other)) | {
+        w.casefold()
+        for t in other
+        for w in map(lambda x: re.sub(r"['’]s$", "", x), _WORD.findall(t))
+        if w[0].isupper() and w.casefold() not in lower
+    }
+    words = {re.sub(r"['’]s$", "", w).casefold() for w in _WORD.findall(known)}
+    return _facts(before + text, len(before), elsewhere) <= words | set(re.findall(r"\d+", known))
+
+
 def reply(req: CompleteRequest, kind: Kind, comp: Completion) -> dict:
     """The answer the Mac reads (teardown 9.12 "The reply", `done.result`): `show`, `insert`, `option` (option[0] is
     `insert`), `source` and `option_sources`, `chunks`, `locked_words`. Quiet answers carry `reason` and
@@ -806,15 +854,19 @@ def reply(req: CompleteRequest, kind: Kind, comp: Completion) -> dict:
     if not found:
         return quiet("model_quiet", None)
     keep: list[tuple[str, Version]] = []
+    ungrounded = 0
     for v in found[: kind.versions]:
         text = v.text.strip() if kind.name == "reply" else v.text.rstrip()
         if v.p == 0 or not _typeable(text) or (req.declined and _same(text, req.declined)):
             continue
         if any(_same(text, k) for k, _ in keep):
             continue
+        if not _grounded(text, req):
+            ungrounded += 1
+            continue
         keep.append((text, v))
     if not keep:
-        return quiet("model_quiet", None)
+        return quiet("ungrounded" if ungrounded else "model_quiet", None)
     first = keep[0]
     sure = score(out, comp, first[1])
     bar = req.bar if req.bar is not None else DEFAULT_BAR

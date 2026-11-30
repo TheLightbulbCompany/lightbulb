@@ -145,10 +145,37 @@ class FieldInfo(_In):
     label: Text(_fit(80)) | None = None
 
 
+# The Mac's class for the app and the front tab's site, logged as counts only (ours). Anything else logs as "other",
+# so no free text reaches the log line.
+APP_CLASSES = frozenset({"chat", "email", "web-mail", "ai", "other"})
+SITE_CLASSES = frozenset(
+    {
+        "gmail",
+        "outlook",
+        "docs",
+        "chatgpt",
+        "claude",
+        "slack",
+        "whatsapp",
+        "discord",
+        "notion",
+        "linkedin",
+        "github",
+        "other",
+    }
+)
+
+
+def _one_of(allowed: frozenset[str]) -> Any:
+    return Annotated[str, AfterValidator(lambda v: v if v in allowed else "other")]
+
+
 class ClientInfo(_In):
     locks: bool | None = None
     tuning: bool | None = None
     fresh: bool | None = None
+    app_class: _one_of(APP_CLASSES) | None = None
+    site_class: _one_of(SITE_CLASSES) | None = None
 
 
 class RecentWork(_In):
@@ -487,6 +514,8 @@ def context_counts(req: CompleteRequest) -> dict[str, int | str]:
         "before_c": len(req.before or ""),
         "after_c": len(req.after or ""),
         "declined": int(bool(req.declined)),
+        "app_class": (req.client and req.client.app_class) or "none",
+        "site_class": (req.client and req.client.site_class) or "none",
     }
 
 

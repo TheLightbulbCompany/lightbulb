@@ -814,6 +814,23 @@ async def test_the_complete_line_counts_every_part_and_logs_no_text(on, caplog):
         assert word not in logged
 
 
+@pytest.mark.parametrize(
+    "client,want",
+    [
+        ({"app_class": "ai", "site_class": "claude"}, ("ai", "claude")),
+        ({"app_class": "web-mail", "site_class": "gmail"}, ("web-mail", "gmail")),
+        ({"app_class": "Sam's inbox", "site_class": "evil.example.com"}, ("other", "other")),  # never free text
+        ({}, ("none", "none")),  # an older Mac
+    ],
+)
+async def test_the_complete_line_logs_the_app_and_site_class(on, caplog, client, want):
+    caplog.set_level(logging.INFO)
+    await post(body=BODY | {"client": client})
+    got = _line(caplog, "complete")
+    assert (got["app_class"], got["site_class"]) == want
+    assert "Sam's" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
 async def test_a_quiet_answer_logs_no_source_and_the_plain_screen_size(on, caplog):
     caplog.set_level(logging.INFO)
     on.text = "#0"

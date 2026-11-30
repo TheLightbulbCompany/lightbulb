@@ -61,7 +61,7 @@ export interface ServiceStackProps extends cdk.StackProps {
  * phone (apps/ios/src/config.ts) have the same constant. RELAY_PROD_LIVE turns prod on once spark-relay-prod is deployed.
  */
 const RELAY_SUBDOMAIN = "thelightbulb";
-const RELAY_PROD_LIVE = false;
+const RELAY_PROD_LIVE = true;
 
 /** The DynamoDB tables the backend reads and writes (DatabaseStack). */
 const SPARK_TABLES = ["users", "containers", "spark-transcripts", "webhook-event-dedup"];

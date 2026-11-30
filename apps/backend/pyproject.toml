@@ -11,7 +11,7 @@ dependencies = [
     "python-dotenv==1.2.4",
     "cryptography>=46.0.7,<47.0.0",
     "httpx[http2]>=0.28.0,<0.29.0",
-    "boto3>=1.44.9",
+    "boto3>=1.44.12",
     "PyJWT[crypto]>=2.14.0",
     "stripe>=14.4.2",
     "websockets>=16.1.1",

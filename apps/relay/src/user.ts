@@ -2,7 +2,7 @@
 // held with the Hibernation API. A frame goes only to a device row of this same object, so another user's device
 // cannot be reached by construction. No timers or alarms: they would keep the object from hibernating.
 import { DurableObject } from 'cloudflare:workers';
-import { CLOSE, FLOOD_MAX, type In, parseOut, PING, PONG, tooBig } from './wire';
+import { CLOSE, type Device, DEVICES_MAX, FLOOD_MAX, type In, type LinkSend, parseOut, PING, PONG, tooBig } from './wire';
 
 type Attachment = { device: string; kind: string };
 
@@ -70,6 +70,64 @@ export class UserRelay extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  // The device records and the one-shot send (RPC from the Worker, which has checked the token and the body).
+
+  /** false when the user already has DEVICES_MAX devices and this is a new one. */
+  putDevice(id: string, d: Device): boolean {
+    const sql = this.ctx.storage.sql;
+    if (!this.row(id) && sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices').one().n >= DEVICES_MAX) return false;
+    sql.exec(
+      `INSERT INTO devices (id, kind, name, public_key, push_token, apns_env, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, name = excluded.name, public_key = excluded.public_key,
+         push_token = excluded.push_token, apns_env = excluded.apns_env, updated_at = excluded.updated_at`,
+      id, d.kind, d.name, d.publicKey, d.pushToken ?? null, d.apnsEnv ?? null, Date.now(),
+    );
+    return true;
+  }
+
+  listDevices(): { id: string; kind: string; name: string; publicKey: string; online: boolean }[] {
+    return this.ctx.storage.sql
+      .exec<{ id: string; kind: string; name: string; public_key: string }>('SELECT id, kind, name, public_key FROM devices ORDER BY id')
+      .toArray()
+      .map((r) => ({ id: r.id, kind: r.kind, name: r.name, publicKey: r.public_key, online: this.open(r.id).length > 0 }));
+  }
+
+  deleteDevice(id: string): void {
+    this.ctx.storage.sql.exec('DELETE FROM devices WHERE id = ?', id);
+    for (const s of this.ctx.getWebSockets(id)) this.shut(s, CLOSE.REMOVED, 'removed');
+  }
+
+  linkSend(m: LinkSend): 'sent' | 'offline' | 'forbidden' {
+    if (!this.row(m.from) || !this.row(m.to)) return 'forbidden';
+    return this.deliver(m.from, m.to, m.env) ? 'sent' : 'offline';
+  }
+
+  /** Forget the user: every socket closed, every row gone (deleteAll is atomic for SQLite-backed objects). */
+  async forget(): Promise<void> {
+    for (const s of this.ctx.getWebSockets()) {
+      this.ended.add(s);
+      try {
+        s.close(CLOSE.REMOVED, 'removed');
+      } catch {}
+    }
+    await this.ctx.storage.deleteAll();
+    this.schema(); // an empty table, so the object still answers (403 to a connect, [] to a list)
+    this.log('forget', {});
+  }
+
+  /** {from, env} to `to`'s open sockets; false when none took it. */
+  private deliver(from: string, to: string, env: string): boolean {
+    const text = JSON.stringify({ from, env } satisfies In);
+    let sent = false;
+    for (const s of this.open(to)) {
+      try {
+        s.send(text);
+        sent = true;
+      } catch {}
+    }
+    return sent;
+  }
+
   webSocketMessage(ws: WebSocket, m: string | ArrayBuffer): void {
     const now = Date.now();
     const c = this.counts.get(ws);
@@ -79,22 +137,14 @@ export class UserRelay extends DurableObject<Env> {
     const from = this.att(ws)?.device;
     const out = typeof m === 'string' ? parseOut(m) : undefined;
     if (!from || !out || out.to === from || !this.row(out.to)) return; // dropped: nothing is sent
-    const to = this.open(out.to);
-    if (to.length === 0) return this.tell([ws], { offline: out.to });
-    let sent = false;
-    const text = JSON.stringify({ from, env: out.env } satisfies In);
-    for (const s of to) {
-      try {
-        s.send(text);
-        sent = true;
-      } catch {}
-    }
-    if (!sent) this.tell([ws], { offline: out.to });
+    if (!this.deliver(from, out.to, out.env)) this.tell([ws], { offline: out.to });
   }
 
   private shut(ws: WebSocket, code: number, reason: string, size?: number) {
     this.log('close', { device: this.att(ws)?.device, code, size });
-    ws.close(code, reason);
+    try {
+      ws.close(code, reason);
+    } catch {}
     this.gone(ws);
   }
 

@@ -1,11 +1,16 @@
-// The Worker: checks the Clerk session token before anything reaches a Durable Object (requests to an object are
-// billed, and the object trusts X-Spark-User), then hands the request to the user's own object.
+// The Worker: checks the Clerk session token (or, for the backend's one route, the relay secret) before anything
+// reaches a Durable Object (requests to an object are billed, and the object trusts what the Worker hands it), then
+// makes one call on the user's own object.
 import { verifySession } from './auth';
-import { DEVICE_ID } from './wire';
+import { DEVICE_ID, FRAME_MAX, parseDevice, parseLinkSend } from './wire';
 
 export { UserRelay } from './user';
 
 const parties = (env: Env) => env.CLERK_AUTHORIZED_PARTIES.split(',').map((s) => s.trim()).filter(Boolean);
+const status = (s: number) => new Response(null, { status: s });
+const json = (body: unknown, s = 200) => Response.json(body, { status: s });
+const BODY_MAX = FRAME_MAX + 4_096; // a link/send body holds one envelope
+const USER_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 async function signedIn(req: Request, env: Env): Promise<string | undefined> {
   const m = /^Bearer (\S+)$/.exec(req.headers.get('Authorization') ?? '');
@@ -13,19 +18,70 @@ async function signedIn(req: Request, env: Env): Promise<string | undefined> {
   return (await verifySession(m[1], { issuer: env.CLERK_ISSUER, parties: parties(env) }))?.userId;
 }
 
+async function body(req: Request): Promise<unknown> {
+  const text = await req.text();
+  if (text.length > BODY_MAX) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The relay secret, compared in constant time (both sides hashed first, so lengths match). */
+async function relaySecret(req: Request, env: Env): Promise<boolean> {
+  const got = req.headers.get('X-Relay-Secret');
+  if (!got || !env.RELAY_SECRET) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([got, env.RELAY_SECRET].map((s) => crypto.subtle.digest('SHA-256', enc.encode(s))));
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
 export default {
   async fetch(req, env): Promise<Response> {
-    const url = new URL(req.url);
-    if (url.pathname === '/connect' && req.method === 'GET') {
-      const userId = await signedIn(req, env);
-      if (!userId) return new Response(null, { status: 401 });
-      if (!DEVICE_ID.test(req.headers.get('X-Spark-Device') ?? '')) return new Response(null, { status: 400 });
-      if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response(null, { status: 426 });
+    const { pathname } = new URL(req.url);
+    const forget = /^\/internal\/users\/([^/]+)$/.exec(pathname);
+    if (forget && req.method === 'DELETE') {
+      if (!(await relaySecret(req, env))) return status(403);
+      const userId = decodeURIComponent(forget[1]);
+      if (!USER_ID.test(userId)) return status(422);
+      await env.USERS.getByName(userId).forget();
+      return status(204);
+    }
+
+    const route = pathname === '/connect' || pathname === '/os/devices' || pathname === '/os/link/send' || pathname.startsWith('/os/devices/');
+    if (!route) return status(404);
+    const userId = await signedIn(req, env);
+    if (!userId) return status(401);
+    const user = env.USERS.getByName(userId);
+
+    if (pathname === '/connect' && req.method === 'GET') {
+      if (!DEVICE_ID.test(req.headers.get('X-Spark-Device') ?? '')) return status(400);
+      if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return status(426);
       const headers = new Headers(req.headers);
       headers.delete('Authorization');
       headers.set('X-Spark-User', userId); // replaces any copy the client sent
-      return env.USERS.getByName(userId).fetch(new Request(req, { headers }));
+      return user.fetch(new Request(req, { headers }));
     }
-    return new Response(null, { status: 404 });
+    if (pathname === '/os/devices' && req.method === 'GET') return json({ devices: await user.listDevices() });
+    if (pathname === '/os/link/send' && req.method === 'POST') {
+      const m = parseLinkSend(await body(req));
+      if (!m) return status(422);
+      const r = await user.linkSend(m);
+      return r === 'sent' ? json({ sent: true }) : r === 'offline' ? json({ detail: 'offline' }, 409) : status(403);
+    }
+    const one = /^\/os\/devices\/([^/]+)$/.exec(pathname);
+    if (one && (req.method === 'PUT' || req.method === 'DELETE')) {
+      const id = decodeURIComponent(one[1]);
+      if (!DEVICE_ID.test(id)) return status(422);
+      if (req.method === 'DELETE') {
+        await user.deleteDevice(id);
+        return status(204);
+      }
+      const d = parseDevice(await body(req));
+      if (!d) return status(422);
+      return (await user.putDevice(id, d)) ? json({ id }) : json({ detail: 'too_many_devices' }, 409);
+    }
+    return status(405);
   },
 } satisfies ExportedHandler<Env>;

@@ -34,3 +34,44 @@ export function parseOut(text: string): Out | undefined {
   if (notify !== undefined && (typeof notify !== 'string' || notify.length > 64)) return undefined;
   return notify === undefined ? { action, to, env } : { action, to, env, notify };
 }
+
+// The device routes' bodies (same shapes and rules as the backend's planned Task 2.1).
+export const DEVICES_MAX = 20;
+export type Device = { kind: 'phone' | 'mac' | 'windows'; name: string; publicKey: string; pushToken?: string; apnsEnv?: 'sandbox' | 'production' };
+export type LinkSend = { from: string; to: string; env: string; notify?: string };
+
+const KEY = /^[A-Za-z0-9_-]{87}$/; // base64url, no padding, of 65 bytes
+const PUSH = /^[0-9a-fA-F]{64,200}$/;
+
+function p256Point(s: unknown): boolean {
+  if (typeof s !== 'string' || !KEY.test(s)) return false;
+  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+  return b.length === 65 && b.charCodeAt(0) === 4;
+}
+
+const obj = (x: unknown): Record<string, unknown> | undefined =>
+  typeof x === 'object' && x !== null && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined;
+
+/** A PUT /os/devices/{id} body, or undefined (422). */
+export function parseDevice(x: unknown): Device | undefined {
+  const b = obj(x);
+  if (!b) return undefined;
+  const { kind, name, publicKey, pushToken, apnsEnv } = b;
+  if (kind !== 'phone' && kind !== 'mac' && kind !== 'windows') return undefined;
+  if (typeof name !== 'string' || name.length < 1 || name.length > 64) return undefined;
+  if (!p256Point(publicKey)) return undefined;
+  if (pushToken !== undefined && (typeof pushToken !== 'string' || !PUSH.test(pushToken))) return undefined;
+  if (apnsEnv !== undefined && apnsEnv !== 'sandbox' && apnsEnv !== 'production') return undefined;
+  return { kind, name, publicKey: publicKey as string, pushToken, apnsEnv } as Device;
+}
+
+/** A POST /os/link/send body, or undefined (422). */
+export function parseLinkSend(x: unknown): LinkSend | undefined {
+  const b = obj(x);
+  if (!b) return undefined;
+  const { from, to, env, notify } = b;
+  if (typeof from !== 'string' || !DEVICE_ID.test(from) || typeof to !== 'string' || !DEVICE_ID.test(to)) return undefined;
+  if (typeof env !== 'string' || tooBig(env)) return undefined;
+  if (notify !== undefined && (typeof notify !== 'string' || notify.length > 64)) return undefined;
+  return { from, to, env, notify };
+}

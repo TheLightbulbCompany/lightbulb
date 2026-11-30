@@ -824,6 +824,28 @@
   opacity: 0.8;
 }
 
+.legal-content h3 {
+  font-weight: 700;
+  margin-top: 24px;
+  margin-bottom: 8px;
+}
+
+.legal-content table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin-bottom: 16px;
+  font-size: var(--text-sm);
+}
+
+.legal-content th,
+.legal-content td {
+  border: 1px solid var(--edge);
+  padding: 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
 .legal-footer {
   border-top: 1px solid var(--edge);
   padding: 32px 24px;

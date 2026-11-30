@@ -10,5 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function AccessibilityPage() {
-  return <LegalDocument dataId="3eb0d2ad-94d8-48d4-a51b-7de55c42e14c" />;
+  return <LegalDocument slug="accessibility" />;
 }

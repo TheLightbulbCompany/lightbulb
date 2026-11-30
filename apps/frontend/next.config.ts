@@ -35,28 +35,19 @@ const clerkOrigins = (() => {
 // (Clerk bot-check) and Vercel (analytics scripts). Our REST API is same-origin
 // too (/api/v1 is rewritten below), so it needs no connect-src entry.
 //
-// Termly (app.termly.io) needs BOTH script-src and connect-src: the SDK is a
-// cross-origin <script> (components/legal/TermlyEmbed.tsx) which then fetches
-// the policy body over XHR. Missing either blanks EVERY legal page — /privacy,
-// /terms and the five other embedded documents — and a blank privacy-policy URL
-// is an App Store 5.1.1 rejection, not merely a broken page. Report-only mode
-// is the only reason that has not bitten; promoting this header to enforcing
-// without these two entries is exactly the trap this note exists to prevent.
-//
 // Only OUR Clerk origins are derived above. Every third-party origin below
-// third-party origin below stays a literal on purpose — Termly, OpenAI,
-// Cloudflare Turnstile, Vercel and PostHog are not ours to rename, and there is
-// nothing to derive them from.
+// stays a literal on purpose — OpenAI, Cloudflare Turnstile, Vercel and PostHog
+// are not ours to rename, and there is nothing to derive them from.
 const reportOnlyCsp = [
   "default-src 'self'",
   "base-uri 'self'",
   "object-src 'none'",
   "frame-ancestors 'self'",
-  `script-src 'self' 'unsafe-inline' 'unsafe-eval' https://*.clerk.accounts.dev ${clerkOrigins.join(" ")} https://challenges.cloudflare.com https://va.vercel-scripts.com https://app.termly.io`,
+  `script-src 'self' 'unsafe-inline' 'unsafe-eval' https://*.clerk.accounts.dev ${clerkOrigins.join(" ")} https://challenges.cloudflare.com https://va.vercel-scripts.com`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
-  `connect-src 'self' https://*.clerk.accounts.dev ${clerkOrigins.join(" ")} https://us.i.posthog.com https://us-assets.i.posthog.com https://app.termly.io https://api.openai.com`,
+  `connect-src 'self' https://*.clerk.accounts.dev ${clerkOrigins.join(" ")} https://us.i.posthog.com https://us-assets.i.posthog.com https://api.openai.com`,
   `frame-src 'self' https://challenges.cloudflare.com https://*.clerk.accounts.dev ${clerkOrigins.join(" ")}`,
   "worker-src 'self' blob:",
   "manifest-src 'self'",

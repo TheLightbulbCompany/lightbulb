@@ -10,5 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function TermsPage() {
-  return <LegalDocument dataId="10d6963d-d6ae-4556-9b11-16442098290c" />;
+  return <LegalDocument slug="terms" />;
 }

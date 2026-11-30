@@ -10,5 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function EulaPage() {
-  return <LegalDocument dataId="fa22a01d-19e7-4725-ad46-ed18b163a611" />;
+  return <LegalDocument slug="eula" />;
 }

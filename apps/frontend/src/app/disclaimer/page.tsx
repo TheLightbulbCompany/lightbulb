@@ -10,5 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function DisclaimerPage() {
-  return <LegalDocument dataId="9225fb57-aa0e-4aad-abb7-f8f7078163ce" />;
+  return <LegalDocument slug="disclaimer" />;
 }

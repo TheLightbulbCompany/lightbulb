@@ -28,6 +28,7 @@ class Store:
     def __init__(self):
         self.turns: list[dict] = []
         self.steps: list[dict] = []
+        self.suggestions: list[dict] = []
         self.objects: list[list[dict]] = []  # one entry per object written: its OTLP exports
         self.ok = True
         self.raises = False
@@ -42,10 +43,11 @@ def store(monkeypatch, jwks):  # noqa: F811
 
     real = spark_traces.to_otlp
 
-    def to_otlp(turns, steps):  # the rows the upload produced, then the real conversion
+    def to_otlp(turns, steps, suggestions=()):  # the rows the upload produced, then the real conversion
         s.turns.extend(turns)
         s.steps.extend(steps)
-        return real(turns, steps)
+        s.suggestions.extend(suggestions)
+        return real(turns, steps, suggestions)
 
     async def put(user_id, exports, checked_at):
         if s.raises:
@@ -551,3 +553,83 @@ async def test_a_body_of_unterminated_key_markers_is_cheap(store):
     r = await post(payload(task=task(steps=steps, request=junk, answer=junk)))
     assert r.status_code == 204 and time.perf_counter() - t0 < 0.5
     assert "-----BEGIN" not in json.dumps(store.steps)
+
+
+# --- autocomplete records (research/2026-11-30-autocomplete-fresh-eyes.md) -------------------------------
+
+
+def suggestion(i="ac_1", **kw):
+    return {
+        "id": i,
+        "at": NOW_MS - 2000,
+        "request": {
+            "before": "The address is",
+            "screen_structured": "[Them:]\nwhere do I send it?\n⟦field⟧",
+            "clipboard": {"text": "221 Baker Street", "ago_s": 20},
+            "trigger": "pause",
+            "client": {"app_class": "chat", "site_class": "other"},
+        },
+        "reply": {
+            "show": True,
+            "insert": " 221 Baker Street",
+            "option": [" 221 Baker Street"],
+            "source": {"kind": "clipboard"},
+            "confidence": -0.4,
+            "id": i,
+        },
+        "outcome": {"accepted": True},
+    } | kw
+
+
+async def test_suggestions_are_one_trace_of_chat_spans(store):
+    r = await post(
+        payload(suggestions=[suggestion("ac_1"), suggestion("ac_2", outcome={"accepted": False, "declined": True})])
+    )
+    assert r.status_code == 204
+    (exports,) = store.objects
+    assert len(exports) == 1  # one trace for the batch
+    spans = [sp for rs in exports[0]["resourceSpans"] for ss in rs["scopeSpans"] for sp in ss["spans"]]
+    assert [sp["name"] for sp in spans] == [f"chat {settings.SPARK_AUTOCOMPLETE_MODEL}"] * 2
+    a = {x["key"]: x["value"] for x in spans[0]["attributes"]}
+    prompt = a["gen_ai.input.messages"]["arrayValue"]["values"][0]["kvlistValue"]["values"][1]["value"]["arrayValue"][
+        "values"
+    ][0]
+    text = {x["key"]: x["value"] for x in prompt["kvlistValue"]["values"]}["content"]["stringValue"]
+    assert "<clipboard>" in text and "The address is⟦cursor⟧" in text  # the prompt the model read, rebuilt
+    assert a["spark.suggestion.accepted"] == {"boolValue": True} and a["spark.suggestion.source"] == {
+        "stringValue": "clipboard"
+    }
+    assert a["spark.suggestion.kind"] == {"stringValue": "grey"} and a["spark.app_class"] == {"stringValue": "chat"}
+    b = {x["key"]: x["value"] for x in spans[1]["attributes"]}
+    assert b["spark.suggestion.declined"] == {"boolValue": True} and b["spark.suggestion.accepted"] == {
+        "boolValue": False
+    }
+
+
+async def test_suggestion_text_is_scrubbed_before_the_prompt_is_built(store):
+    s = suggestion(
+        request={"before": f"my token is {KEY} and", "trigger": "pause"}, reply={"show": True, "option": [f" {KEY}"]}
+    )
+    await post(payload(suggestions=[s]))
+    (row,) = store.suggestions
+    assert KEY not in row["prompt"] and KEY not in row["options"][0]
+
+
+async def test_a_bad_suggestion_is_skipped_and_a_bad_request_keeps_its_reply(store):
+    await post(payload(suggestions=[{"id": "bad id!"}, "x", suggestion("ac_3", request={"before": 5})]))
+    (row,) = store.suggestions
+    assert row["suggestion_id"] == "ac_3" and row["prompt"] is None and row["options"] == [" 221 Baker Street"]
+
+
+async def test_an_opted_out_user_stores_no_suggestions(store):
+    store.ok = False
+    await post(payload(suggestions=[suggestion()]))
+    assert not store.objects and not store.suggestions
+
+
+async def test_a_long_draft_keeps_its_end_and_a_long_screen_its_field(store):
+    before = "old " * 4_500 + "the newest words"
+    screen = "x" * 30_000 + "⟦field⟧" + "y" * 30_000
+    await post(payload(suggestions=[suggestion(request={"before": before, "screen": screen, "trigger": "pause"})]))
+    (row,) = store.suggestions
+    assert "the newest words⟦cursor⟧" in row["prompt"] and "⟦field⟧" in row["prompt"]

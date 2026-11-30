@@ -75,13 +75,13 @@ cd apps/frontend && pnpm test
 Spark's routes are `routers/os.py` and `routers/os_billing.py`, mounted at `/api/v1/os`:
 
 - `GET /config` (public: price and trial), `GET` and `DELETE /account`, `POST /referral`, `POST /event`,
-  `POST /log` (typed lines and the work log, into the Spark store), `POST /channel`.
+  `POST /log` (typed lines, the work log and batches of autocomplete records, into the Spark store), `POST /channel`.
 - `POST /voice-session`, `GET` and `DELETE /voice-session/{id}`: GPT-Live WebRTC sessions
   (`core/voice/os_voice.py`). The Mac's audio goes straight to OpenAI. The backend holds a sideband that meters and
   ends the session and, when `SPARK_TRANSCRIPTS_ENABLED` is set, saves the text transcript (never audio), kept 90
   days by TTL.
 - `POST /assist/complete` and `POST /assist/reach`: autocomplete (`routers/os_autocomplete.py`,
-  `core/services/autocomplete.py`). One model call each on the company OpenAI key; a suggestion the word check flags as naming an unsupported fact is then judged by a decision model (Jev) on Vercel AI Gateway (`AI_GATEWAY_API_KEY`, secret `lightbulb/{env}/ai_gateway_key`; without a `vck_` key it is dropped). No text is logged or stored. Both
+  `core/services/autocomplete.py`). One model call each on the company OpenAI key; a suggestion the word check flags as naming an unsupported fact is then judged by a decision model (Jev) on Vercel AI Gateway (`AI_GATEWAY_API_KEY`, secret `lightbulb/{env}/ai_gateway_key`; without a `vck_` key it is dropped). The route itself logs and stores no text; the app uploads its suggestion records (request, versions, outcome) through `POST /log`, where `spark_store.suggestion_rows` rebuilds the prompt from the scrubbed request and stores one `chat` span per suggestion, one trace per upload. Both
   answer 404 unless `SPARK_AUTOCOMPLETE_ENABLED` (CDK: on in dev and prod; "0" is the kill switch), and share per-person daily ceilings
   (`SPARK_AUTOCOMPLETE_DAILY_MAX` requests, `SPARK_AUTOCOMPLETE_DAILY_CHARS` prompt characters). Using it starts the trial. Streaming would need the CloudFront path in `docs/spark-autocomplete-streaming.md`.
 - `GET /checkout` and `GET /portal`: Spark's billing links. They take no Clerk session; they carry a short-lived

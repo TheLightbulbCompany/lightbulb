@@ -257,6 +257,99 @@ def log_rows(user_id: str, install_id: str, body: dict, scope: str, now_us: int,
     return turns, rows
 
 
+# --- the app's autocomplete records: one row per suggestion ------------------------------------------------
+
+SUGGESTIONS_MAX = 50  # per upload; the app sends a batch every 25 or so
+PROMPT_MAX = 60_000  # the prompt rebuilt from the request; its end (the draft) is kept
+REPLY_TEXT_MAX = 2_000
+_REASON = re.compile(r"[a-z_]{1,40}")
+
+
+def _scrubbed(v: object, depth: int = 0) -> object:
+    """Every string in an uploaded request body, scrubbed (and so cut to SCRUB_MAX); lists and maps cut to 64 items."""
+    if isinstance(v, str):
+        return scrub(v)
+    if depth > 6:
+        return None
+    if isinstance(v, list):
+        return [_scrubbed(x, depth + 1) for x in v[:64]]
+    if isinstance(v, dict):
+        return {k: _scrubbed(x, depth + 1) for k, x in list(v.items())[:64] if isinstance(k, str)}
+    return v
+
+
+def suggestion_rows(user_id: str, install_id: str, body: dict, now_us: int, meta: dict) -> list[dict]:
+    """One row per autocomplete suggestion the app reports: the prompt the model read (rebuilt from the request it
+    sent, every text scrubbed first), the versions it wrote, the server's verdict and what the person did. Pure and
+    CPU-bound: call it off the event loop. Rows of one upload share `batch`, so they make one trace."""
+    from core.observability import spark_events  # here: spark_events imports product_analytics
+    from core.services import autocomplete as ac  # here: it reads settings at import
+
+    who = {"platform": meta.get("platform"), "app_version": meta.get("app_version")}
+    items = body.get("suggestions")
+    rows = []
+    for s in items[:SUGGESTIONS_MAX] if isinstance(items, list) else []:
+        sid = _pat(s.get("id"), _ID) if isinstance(s, dict) else None
+        if not sid:
+            continue
+        prompt, kind, req = None, None, None
+        raw = dict(s["request"]) if isinstance(s.get("request"), dict) else {}
+        # The cursor's side of each long field is kept before scrubbing cuts any text to its first SCRUB_MAX characters.
+        for k, cut in (
+            ("before", ac._tail(8_000)),
+            ("after", ac._head(2_000)),
+            ("screen", ac._around(15_000)),
+            ("screen_structured", ac._around(15_000)),
+        ):
+            if isinstance(raw.get(k), str):
+                raw[k] = cut(raw[k])
+        try:
+            req = ac.CompleteRequest.model_validate(_scrubbed(raw))
+            kind = ac.kind_of(req)
+            prompt = ac._plain(ac.messages(req, kind)[1])
+        except Exception:  # noqa: BLE001 -- a request that no longer validates keeps its reply and outcome
+            req = None
+        if prompt and len(prompt) > PROMPT_MAX:
+            prompt = CUT + prompt[-(PROMPT_MAX - len(CUT)) :]
+        reply = s.get("reply") if isinstance(s.get("reply"), dict) else {}
+        options = (
+            [t for o in (reply.get("option") or [])[:3] if (t := _fit(o, REPLY_TEXT_MAX))]
+            if isinstance(reply.get("option"), list)
+            else []
+        )
+        if not options and (t := _fit(reply.get("insert"), REPLY_TEXT_MAX)):
+            options = [t]
+        src = reply.get("source")
+        conf = reply.get("confidence")
+        out = s.get("outcome") if isinstance(s.get("outcome"), dict) else {}
+        client = req.client if req and req.client else None
+        rows.append(
+            {
+                "row_id": str(uuid.uuid5(spark_events.NS, f"{user_id}:{install_id}:{sid}")),
+                "ts": _ts(s.get("at"), now_us, now_us),
+                "user_id": user_id,
+                "suggestion_id": sid,
+                "kind": "reply" if kind and kind.name == "reply" else "grey" if kind else None,
+                "trigger": req.trigger if req else None,
+                "model": settings.SPARK_AUTOCOMPLETE_MODEL,
+                "prompt": prompt,
+                "options": options,
+                "shown": reply.get("show") if isinstance(reply.get("show"), bool) else None,
+                "reason": _pat(reply.get("reason"), _REASON),
+                "source": src.get("kind") if isinstance(src, dict) and src.get("kind") in ac.SOURCES else None,
+                "confidence": float(conf) if isinstance(conf, int | float) and not isinstance(conf, bool) else None,
+                "accepted": out.get("accepted") if isinstance(out.get("accepted"), bool) else None,
+                "declined": out.get("declined") if isinstance(out.get("declined"), bool) else None,
+                "app_class": client.app_class if client else None,
+                "site_class": client.site_class if client else None,
+            }
+            | who
+        )
+    for r in rows:
+        r["batch"] = rows[0]["row_id"]
+    return rows
+
+
 STATUSES = ("done", "failed", "cancelled")
 KINDS = ("tool", "confirm", "error", "note", "screenshot", "thinking", "commentary")
 

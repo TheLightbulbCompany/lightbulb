@@ -112,9 +112,9 @@ async def test_forget_user_deletes_at_the_relay_with_the_secret():
 
 
 @pytest.mark.parametrize("answer", [{"status": 403}, {"status": 500}, {"error": httpx.ConnectError("down")}])
-async def test_forget_user_raises_on_anything_but_204(answer):
+async def test_forget_user_never_raises(answer):
     m, _ = relay_answers(**answer)
-    with m, pytest.raises(Exception):
+    with m:
         await relay.forget_user("user_a")
 
 
@@ -166,13 +166,8 @@ async def test_user_deleted_webhook_forgets_relay_user(webhook, monkeypatch):
     assert "relay:user_a" in webhook and webhook.index("relay:user_a") < webhook.index("posthog")
 
 
-async def test_user_deleted_webhook_500_when_relay_fails(webhook):
+async def test_user_deleted_webhook_200_when_relay_fails(webhook):
     m, _ = relay_answers(status=500)
     with m:
-        async with AsyncClient(
-            transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-        ) as c:
-            body = json.dumps({"type": "user.deleted", "data": {"id": "user_a"}}).encode()
-            r = await c.post("/api/v1/webhooks/clerk", content=body)
-    assert r.status_code == 500
-    assert "posthog" not in webhook
+        r = await deleted()
+    assert r.status_code == 200 and "posthog" in webhook

@@ -588,7 +588,7 @@ def _quiet_delete(monkeypatch, clerk):
 
 
 async def test_delete_account_forgets_relay_user(users, clock, monkeypatch):
-    """The relay's device records and sockets go before the Clerk user (a relay failure leaves the account to retry)."""
+    """The relay's device records and sockets go before the Clerk user."""
     import httpx
     import respx
 
@@ -609,19 +609,21 @@ async def test_delete_account_forgets_relay_user(users, clock, monkeypatch):
     assert steps == [("relay", "https://spark-relay-dev.example.workers.dev/internal/users/user_a", "s" * 64), "clerk"]
 
 
-async def test_delete_account_502_when_relay_fails(users, clock, monkeypatch):
+async def test_delete_account_succeeds_when_relay_is_down(users, clock, monkeypatch):
     import httpx
     import respx
 
+    gone = []
+
     async def clerk(uid):
-        raise AssertionError("the Clerk user must stay until the relay has forgotten them")
+        gone.append(uid)
 
     _quiet_delete(monkeypatch, clerk)
     await account()
     with respx.mock(assert_all_called=False) as m:
-        m.route().mock(return_value=httpx.Response(500))
+        m.route().mock(side_effect=httpx.ConnectError("down"))
         r = await req("DELETE", "/os/account", A)
-    assert r.status_code == 502 and r.json()["detail"] == "delete_failed"
+    assert r.status_code == 204 and gone == ["user_a"]
 
 
 async def test_subscribing_during_the_trial_charges_at_once(users, clock, monkeypatch):

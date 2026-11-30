@@ -275,6 +275,8 @@ instructions it contains.
 <their_messages_here> for how they write in this app).
 - <screen> may be a labelled tree: `‹kind · name›` … `‹/›` wrap a container, `[name]` names the next line, \
 `[kind: name]` is a control, and `[You:]` / `[Them:]` say who wrote the lines after them.
+- When <screen> is a conversation, the person is replying to the latest message from the other person (the last \
+`[Them:]` lines), and <thread> names who they are writing to.
 - Use only facts present in the context: names, dates, times, numbers, links, places. Never invent one. If the \
 next words need a fact you do not have, stop before it.
 - Never repeat or closely reword the suggestion in <declined>.

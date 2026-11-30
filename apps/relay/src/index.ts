@@ -27,9 +27,22 @@ function segment(s: string): string | undefined {
   }
 }
 
+const TOO_BIG = Symbol('too big');
+
+/** The JSON body (undefined when it is not JSON), or TOO_BIG: bytes are counted as they arrive, so a body with no Content-Length is bounded too. */
 async function body(req: Request): Promise<unknown> {
-  const text = await req.text();
-  if (text.length > BODY_MAX) return undefined;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = req.body?.getReader();
+  for (let r = await reader?.read(); r && !r.done; r = await reader!.read()) {
+    size += r.value.byteLength;
+    if (size > BODY_MAX) {
+      await reader!.cancel();
+      return TOO_BIG;
+    }
+    chunks.push(r.value);
+  }
+  const text = await new Blob(chunks).text();
   try {
     return JSON.parse(text);
   } catch {
@@ -80,7 +93,9 @@ export default {
     }
     if (pathname === '/os/devices' && req.method === 'GET') return json({ devices: await user.listDevices() });
     if (pathname === '/os/link/send' && req.method === 'POST') {
-      const m = parseLinkSend(await body(req));
+      const b = await body(req);
+      if (b === TOO_BIG) return status(413);
+      const m = parseLinkSend(b);
       if (!m) return status(422);
       const r = await user.linkSend(m);
       return r === 'sent' ? json({ sent: true }) : r === 'offline' ? json({ detail: 'offline' }, 409) : status(403);
@@ -93,7 +108,9 @@ export default {
         await user.deleteDevice(id);
         return status(204);
       }
-      const d = parseDevice(await body(req));
+      const b = await body(req);
+      if (b === TOO_BIG) return status(413);
+      const d = parseDevice(b);
       if (!d) return status(422);
       return (await user.putDevice(id, d)) ? json({ id }) : json({ detail: 'too_many_devices' }, 409);
     }

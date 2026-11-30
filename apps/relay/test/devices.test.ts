@@ -2,6 +2,7 @@ import { exports } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import { connect, newUser, upgrade, URL_ } from './client';
 import { token, WEB } from './tokens';
+import { FRAME_MAX } from '../src/wire';
 
 const A = 'device-aaaa';
 const B = 'device-bbbb';
@@ -54,6 +55,41 @@ describe('devices', () => {
       body: '{}',
     });
     expect(res.status).toBe(413);
+  });
+
+  it('a body with no Content-Length (chunked) is counted as it is read: over the limit → 413 and the stream is cancelled; at the limit → accepted', async () => {
+    const BODY_MAX = FRAME_MAX + 4_096;
+    const chunked = (bytes: Uint8Array) => {
+      let at = 0;
+      const s = { cancelled: false, sent: 0 };
+      const stream = new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (at >= bytes.length) return c.close();
+          const chunk = bytes.subarray(at, at + 16_384);
+          at += chunk.length;
+          s.sent = at;
+          c.enqueue(chunk);
+        },
+        cancel() {
+          s.cancelled = true;
+        },
+      });
+      return { stream, s };
+    };
+    const send = async (user: string, method: string, path: string, stream: ReadableStream) =>
+      exports.default.fetch(`${URL_}${path}`, { method, headers: { Authorization: `Bearer ${await token({ sub: user })}`, 'Content-Type': 'application/json' }, body: stream });
+
+    const user = newUser();
+    for (const [method, path] of [['PUT', `/os/devices/${A}`], ['POST', '/os/link/send']]) {
+      const big = chunked(new Uint8Array(BODY_MAX * 8).fill(0x20));
+      const res = await send(user, method, path, big.stream);
+      expect(res.status).toBe(413);
+      expect(big.s.cancelled).toBe(true);
+      expect(big.s.sent).toBeLessThan(BODY_MAX * 8);
+    }
+    const json = JSON.stringify(body());
+    const exact = chunked(new TextEncoder().encode(json + ' '.repeat(BODY_MAX - json.length)));
+    expect((await send(user, 'PUT', `/os/devices/${A}`, exact.stream)).status).toBe(200);
   });
 
   it('two users registering the same device id do not affect each other', async () => {

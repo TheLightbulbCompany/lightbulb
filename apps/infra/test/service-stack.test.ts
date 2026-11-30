@@ -28,6 +28,7 @@ function buildServiceStack(environment: "dev" | "prod"): Template {
       posthogProjectApiKey: `lightbulb/${environment}/posthog_project_api_key`,
       paperclipServiceTokenKey: `lightbulb/${environment}/paperclip_service_token_key`,
       openaiApiKey: `lightbulb/${environment}/openai_api_key`,
+      aiGatewayKey: `lightbulb/${environment}/ai_gateway_key`,
       apnsKey: `lightbulb/${environment}/apns_key`,
       relaySecret: `lightbulb/${environment}/relay_secret`,
     },
@@ -65,6 +66,7 @@ describe("ServiceStack — the Spark backend", () => {
     const names = backendContainer(SERVICE_TEMPLATE_DEV).Secrets.map((s: any) => s.Name).sort();
     expect(names).toEqual(
       [
+        "AI_GATEWAY_API_KEY",
         "APNS_KEY",
         "CLERK_ISSUER",
         "CLERK_SECRET_KEY",

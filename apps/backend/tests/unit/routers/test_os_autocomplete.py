@@ -989,3 +989,75 @@ async def test_every_version_ungrounded_is_quiet_ungrounded(on):
     on.text = "#70 thread\nYes! Sam's coming too.\n#50 flow\nSee you at Lucia's."
     a = (await post(body=DINNER)).json()
     assert a["show"] is False and a["reason"] == "ungrounded" and "insert" not in a
+
+
+# --- the fact check: a flagged version goes to the decision model (research 2026-11-30, fresh eyes) ----------------
+
+
+@pytest.fixture
+def judge(monkeypatch):
+    """The gateway's decisions endpoint, answering `probability` (a number, or an exception / status to fail)."""
+    seen: list[dict] = []
+    state = {"probability": 0.1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append({"auth": request.headers["authorization"], **json.loads(request.content)})
+        p = state["probability"]
+        if isinstance(p, Exception):
+            raise p
+        if isinstance(p, int) and p >= 400:
+            return httpx.Response(p)
+        return httpx.Response(200, json={"answers": [{"type": "predicate", "name": "unsupported", "probability": p}]})
+
+    monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "vck_test")
+    monkeypatch.setattr(ac, "_judge_http", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    state["seen"] = seen
+    return state
+
+
+COPIED = {"before": "The address is", "screen": "⟦field⟧", "clipboard": {"text": "221 Baker Street", "ago_s": 20}}
+
+
+async def test_a_flagged_fact_the_judge_finds_given_is_shown(on, judge):
+    on.text = "#90 clipboard\n 221 Baker Street"
+    a = (await post(body=COPIED)).json()
+    assert a["show"] is True and a["insert"] == " 221 Baker Street"
+    [call] = judge["seen"]
+    assert call["auth"] == "Bearer vck_test" and call["model"] == "typesafe-ai/jev"
+    assert call["providerOptions"] == {"gateway": {"zeroDataRetention": True}}
+    assert call["input"].endswith("SUGGESTED CONTINUATION:\n 221 Baker Street") and "221 Baker Street" in call["input"]
+
+
+async def test_a_flagged_fact_the_judge_finds_made_up_is_dropped(on, judge):
+    judge["probability"] = 0.97
+    on.text = "#90 message\n and Sam can come at 8."
+    a = (await post(body=DINNER | {"trigger": None, "before": "Yes, I'm in"})).json()
+    assert a["show"] is False and a["reason"] == "ungrounded"
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout("slow"), 500, "not a number"])
+async def test_a_judge_that_fails_drops_the_flagged_version_as_before(on, judge, failure):
+    judge["probability"] = failure
+    on.text = "#90 clipboard\n 221 Baker Street"
+    a = (await post(body=COPIED)).json()
+    assert a["show"] is False and a["reason"] == "ungrounded"
+
+
+async def test_versions_the_word_check_passes_never_reach_the_judge(on, judge):
+    on.text = "#90 message\n see you then!"
+    a = (await post(body={"before": "Sounds good,", "screen": "[Them:]\nwant to meet?\n⟦field⟧"})).json()
+    assert a["show"] is True and judge["seen"] == []
+
+
+async def test_without_a_gateway_key_nothing_is_asked_and_the_flag_drops(on, judge, monkeypatch):
+    monkeypatch.setattr(settings, "AI_GATEWAY_API_KEY", "placeholder-from-cdk")
+    on.text = "#90 clipboard\n 221 Baker Street"
+    a = (await post(body=COPIED)).json()
+    assert a["show"] is False and judge["seen"] == []
+
+
+async def test_tab_tab_keeps_only_the_versions_the_judge_clears(on, judge):
+    judge["probability"] = 0.9
+    on.text = "#70 thread\nYes! Sam's coming too.\n#50 thread\nSure, what time?"
+    a = (await post(body=DINNER)).json()
+    assert a["option"] == ["Sure, what time?"] and len(judge["seen"]) == 1

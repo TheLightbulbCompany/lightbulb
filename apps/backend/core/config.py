@@ -137,6 +137,10 @@ class Settings(BaseSettings):
     SPARK_AUTOCOMPLETE_ENABLED: bool = False
     #: The model behind it (developers.openai.com/api/docs/models/gpt-6-luna).
     SPARK_AUTOCOMPLETE_MODEL: str = "gpt-6-luna"
+    #: Vercel AI Gateway key (CDK secret `ai_gateway_key`) and the decision model that judges a suggestion the word check
+    #: flags (`autocomplete.judge`). Without a vck_ key the check is off and a flagged suggestion is dropped.
+    AI_GATEWAY_API_KEY: str = ""
+    SPARK_AUTOCOMPLETE_JUDGE_MODEL: str = "typesafe-ai/jev"
     #: Suggestions one person may ask for per UTC day: a spend ceiling, well above a heavy typer's ~1,500 pauses.
     SPARK_AUTOCOMPLETE_DAILY_MAX: int = 3000
     #: Prompt characters one person may send per UTC day, both routes together: the ceiling on input spend, since one

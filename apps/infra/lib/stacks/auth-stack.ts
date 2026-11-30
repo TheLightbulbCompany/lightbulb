@@ -11,6 +11,7 @@ export interface AuthSecrets {
   stripeWebhookSecret: secretsmanager.ISecret;
   posthogProjectApiKey: secretsmanager.ISecret;
   openaiApiKey: secretsmanager.ISecret;
+  aiGatewayKey: secretsmanager.ISecret;
   apnsKey: secretsmanager.ISecret;
   relaySecret: secretsmanager.ISecret;
 }
@@ -88,6 +89,9 @@ export class AuthStack extends cdk.Stack {
       posthogProjectApiKey: createSecret("PosthogProjectApiKey", "posthog_project_api_key"),
       // The CDK-generated placeholder is intentionally not a valid key: voice stays off until the owner sets a real sk- key.
       openaiApiKey: createSecret("OpenaiApiKey", "openai_api_key"),
+      // Vercel AI Gateway key for autocomplete's fact check (Jev). The CDK-generated placeholder is not a vck_ key, so
+      // the check stays off (a flagged suggestion is dropped, as before) until the owner stores the real key.
+      aiGatewayKey: createSecret("AiGatewayKey", "ai_gateway_key"),
       // Apple push key for Spark's sealed phone alerts, as JSON (core/services/apns.py has the shape). The
       // CDK-generated placeholder is not that shape, so alerts answer "unconfigured" until the owner stores the key.
       apnsKey: createSecret("ApnsKey", "apns_key"),

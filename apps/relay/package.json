@@ -1,0 +1,20 @@
+{
+  "name": "spark-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --max-workers=1 --no-isolate",
+    "typecheck": "wrangler types --env dev > /dev/null && tsc --noEmit",
+    "types": "wrangler types --env dev",
+    "deploy:dev": "wrangler deploy --env dev",
+    "deploy:prod": "wrangler deploy --env prod"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.1",
+    "@msw/cloudflare": "^0.2.0",
+    "msw": "^3.0.8",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.169.1"
+  }
+}

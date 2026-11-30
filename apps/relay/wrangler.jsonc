@@ -1,0 +1,34 @@
+// Spark's relay: one Worker, one Durable Object per user. Deployed only as `--env dev` or `--env prod`
+// (Workers spark-relay-dev and spark-relay-prod); the bare name is never deployed. No account id here:
+// Wrangler reads it from the login. Secrets are set with `wrangler secret put <NAME> --env <env>`.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "spark-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-29",
+  // No Workers Logs: nothing per message is kept. Debug with `wrangler tail --env dev`.
+  "observability": { "enabled": false },
+  "exports": {
+    "UserRelay": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "env": {
+    "dev": {
+      "durable_objects": { "bindings": [{ "name": "USERS", "class_name": "UserRelay" }] },
+      // CLERK_AUTHORIZED_PARTIES: the same list as apps/infra/lib/stacks/service-stack.ts for dev; change both together.
+      "vars": {
+        "CLERK_AUTHORIZED_PARTIES": "https://dev.thelightbulb.company,https://admin.dev.thelightbulb.company,http://localhost:3000,spark-dev://renderer",
+        "BACKEND_URL": "https://api-dev.thelightbulb.company"
+      },
+      "secrets": { "required": ["CLERK_ISSUER", "RELAY_SECRET"] }
+    },
+    "prod": {
+      "durable_objects": { "bindings": [{ "name": "USERS", "class_name": "UserRelay" }] },
+      // CLERK_AUTHORIZED_PARTIES: the same list as apps/infra/lib/stacks/service-stack.ts for prod; change both together.
+      "vars": {
+        "CLERK_AUTHORIZED_PARTIES": "https://thelightbulb.company,https://www.thelightbulb.company,https://admin.thelightbulb.company,spark://renderer",
+        "BACKEND_URL": "https://api.thelightbulb.company"
+      },
+      "secrets": { "required": ["CLERK_ISSUER", "RELAY_SECRET"] }
+    }
+  }
+}

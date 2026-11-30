@@ -1,0 +1,35 @@
+# Relay CI (PRs): type check and the Workers-runtime test suite (Miniflare, no network). Nothing deploys:
+# the relay is deployed by hand with `npm run deploy:dev` / `deploy:prod` (apps/relay).
+name: Relay CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/relay/**"
+      - ".github/workflows/relay.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/relay
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24" # wrangler 4 and miniflare need Node 22.12 or later
+          cache: npm
+          cache-dependency-path: apps/relay/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test

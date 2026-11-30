@@ -35,8 +35,10 @@ The network CLI (`TheLightbulbCompany/cli`) is kept. This repo only serves its p
 
 ## Monorepo
 
-Three independent apps: `apps/frontend` (pnpm, from the repo root), `apps/infra` (npm, its own
-`package-lock.json`), `apps/backend` (uv).
+Four independent apps: `apps/frontend` (pnpm, from the repo root), `apps/infra` (npm, its own
+`package-lock.json`), `apps/backend` (uv), and `apps/relay` (npm, its own `package-lock.json`): Spark's phone-to-computer
+relay, a Cloudflare Worker with one Durable Object per user, tested in Miniflare (`npm test`) and deployed by hand
+(`npm run deploy:dev`), never by a merge.
 
 ```bash
 pnpm install                                    # website deps, from the repo root

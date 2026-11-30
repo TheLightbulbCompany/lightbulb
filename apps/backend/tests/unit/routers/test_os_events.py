@@ -55,6 +55,7 @@ VALID = {
     "phone_paired": {},
     "conversation_started": {"mode": "voice_only"},
     "answer_sent": {"from": "island"},
+    "suggestion_outcome": {"accepted": True, "kind": "grey", "source": "memory"},
 }
 
 
@@ -191,6 +192,7 @@ ENGINE_TABLE = {
     "phone_paired": [],
     "conversation_started": ["mode"],
     "answer_sent": ["from"],
+    "suggestion_outcome": ["accepted", "kind", "source"],
 }
 
 
@@ -208,6 +210,8 @@ ENUMS = {  # the canonical values of each new enum; the engine sends exactly the
     ("feature_used", "feature"): ["automation_created", "dictation", "marks"],
     ("conversation_started", "mode"): ["extension", "voice_only"],
     ("answer_sent", "from"): ["app", "island", "alert"],
+    ("suggestion_outcome", "kind"): ["grey", "reply"],
+    ("suggestion_outcome", "source"): ["message", "thread", "screen", "clipboard", "mind", "memory", "flow", "work", "none"],
     ("heard_from_answered", "choice"): [
         "friend_or_invite", "x_twitter", "youtube", "tiktok_reels", "reddit", "hacker_news", "product_hunt",
         "newsletter_or_podcast", "search_or_ai_assistant", "windows_store", "other", "skipped",

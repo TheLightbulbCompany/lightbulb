@@ -126,6 +126,13 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     "phone_paired": {},
     "conversation_started": {"mode": _enum("extension", "voice_only")},
     "answer_sent": {"from": _enum("app", "island", "alert")},
+    # One per autocomplete suggestion shown: kept (Tab) or not, grey text or a Tab Tab reply, and the server's source
+    # label for it (`core.services.autocomplete.SOURCES`, or "none"). Never any text.
+    "suggestion_outcome": {
+        "accepted": _bool,
+        "kind": _enum("grey", "reply"),
+        "source": _enum("message", "thread", "screen", "clipboard", "mind", "memory", "flow", "work", "none"),
+    },
 }
 
 

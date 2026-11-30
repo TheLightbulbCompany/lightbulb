@@ -625,3 +625,11 @@ async def test_an_opted_out_user_stores_no_suggestions(store):
     store.ok = False
     await post(payload(suggestions=[suggestion()]))
     assert not store.objects and not store.suggestions
+
+
+async def test_a_long_draft_keeps_its_end_and_a_long_screen_its_field(store):
+    before = "old " * 4_500 + "the newest words"
+    screen = "x" * 30_000 + "⟦field⟧" + "y" * 30_000
+    await post(payload(suggestions=[suggestion(request={"before": before, "screen": screen, "trigger": "pause"})]))
+    (row,) = store.suggestions
+    assert "the newest words⟦cursor⟧" in row["prompt"] and "⟦field⟧" in row["prompt"]

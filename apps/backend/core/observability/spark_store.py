@@ -293,8 +293,18 @@ def suggestion_rows(user_id: str, install_id: str, body: dict, now_us: int, meta
         if not sid:
             continue
         prompt, kind, req = None, None, None
+        raw = dict(s["request"]) if isinstance(s.get("request"), dict) else {}
+        # The cursor's side of each long field is kept before scrubbing cuts any text to its first SCRUB_MAX characters.
+        for k, cut in (
+            ("before", ac._tail(8_000)),
+            ("after", ac._head(2_000)),
+            ("screen", ac._around(15_000)),
+            ("screen_structured", ac._around(15_000)),
+        ):
+            if isinstance(raw.get(k), str):
+                raw[k] = cut(raw[k])
         try:
-            req = ac.CompleteRequest.model_validate(_scrubbed(s.get("request") or {}))
+            req = ac.CompleteRequest.model_validate(_scrubbed(raw))
             kind = ac.kind_of(req)
             prompt = ac._plain(ac.messages(req, kind)[1])
         except Exception:  # noqa: BLE001 -- a request that no longer validates keeps its reply and outcome

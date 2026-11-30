@@ -123,6 +123,9 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     "automation_fired": {"ok": _bool, "brain": _bool},
     "task_stopped": {"task_id": _match(TASK_ID), "how": _enum("pressed", "said", "other")},
     "feature_used": {"feature": _enum("automation_created", "dictation", "marks")},
+    "phone_paired": {},
+    "conversation_started": {"mode": _enum("extension", "voice_only")},
+    "answer_sent": {"from": _enum("app", "island", "alert")},
 }
 
 
@@ -130,7 +133,7 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
 COMMON: dict[str, tuple[str, Callable[[object], bool]]] = {
     "appVersion": ("app_version", _match(VERSION)),
     "osVersion": ("os_version", _match(OS_VERSION)),
-    "platform": ("platform", _enum("mac", "windows")),
+    "platform": ("platform", _enum("mac", "windows", "ios")),
 }
 
 

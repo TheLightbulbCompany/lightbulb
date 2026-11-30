@@ -701,6 +701,8 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
             os_voice.spawn(os_voice.stop_transcripts(auth.user_id, opt_at))
         elif on is True:
             os_voice.spawn(os_voice.clear_opt_out(auth.user_id, opt_at))
+    if auth and body.get("event") != "analytics_optout_set" and await spark_store.opted_out(auth.user_id):
+        return Response(status_code=204)  # an opted-out or deleted account sends nothing
     if _unreleased(body):  # after the opt-out above; a 204 like any dropped event, so the app's gates behave the same
         put_metric("spark_events.dropped_no_release_version")
         return Response(status_code=204)

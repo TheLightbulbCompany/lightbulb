@@ -112,10 +112,16 @@ async def test_forget_user_deletes_at_the_relay_with_the_secret():
 
 
 @pytest.mark.parametrize("answer", [{"status": 403}, {"status": 500}, {"error": httpx.ConnectError("down")}])
-async def test_forget_user_never_raises(answer):
+async def test_forget_user_never_raises_and_says_it_failed(answer):
     m, _ = relay_answers(**answer)
     with m:
-        await relay.forget_user("user_a")
+        assert await relay.forget_user("user_a") is False
+
+
+async def test_forget_user_says_it_worked():
+    m, _ = relay_answers()
+    with m:
+        assert await relay.forget_user("user_a") is True
 
 
 async def test_forget_user_is_a_no_op_while_the_relay_is_not_deployed(monkeypatch):
@@ -159,6 +165,7 @@ async def deleted():
 async def test_user_deleted_webhook_forgets_relay_user(webhook, monkeypatch):
     async def forget(uid):
         webhook.append(f"relay:{uid}")
+        return True
 
     monkeypatch.setattr(relay, "forget_user", forget)
     r = await deleted()
@@ -166,8 +173,14 @@ async def test_user_deleted_webhook_forgets_relay_user(webhook, monkeypatch):
     assert "relay:user_a" in webhook and webhook.index("relay:user_a") < webhook.index("posthog")
 
 
-async def test_user_deleted_webhook_200_when_relay_fails(webhook):
+async def test_user_deleted_webhook_fails_when_relay_fails_so_svix_retries(webhook):
     m, _ = relay_answers(status=500)
     with m:
-        r = await deleted()
-    assert r.status_code == 200 and "posthog" in webhook
+        with pytest.raises(RuntimeError):
+            await deleted()
+    assert "posthog" not in webhook
+
+
+async def test_user_deleted_webhook_ok_while_the_relay_is_not_deployed(webhook, monkeypatch):
+    monkeypatch.setattr(settings, "RELAY_URL", "")
+    assert (await deleted()).status_code == 200

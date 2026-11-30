@@ -263,7 +263,8 @@ async def handle_clerk_webhook(request: Request):
         try:
             await cancel_for_deleted_user(user_id)
             await user_repo.delete(user_id)
-            await relay.forget_user(user_id)  # the relay's device records and sockets
+            if not await relay.forget_user(user_id):  # the relay's device records and sockets
+                raise RuntimeError("relay forget failed")  # non-2xx: Svix retries (idempotent)
         except Exception:
             put_metric("clerk.webhook.user_deleted_wipe_failed")
             raise

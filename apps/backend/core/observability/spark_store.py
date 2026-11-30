@@ -263,11 +263,10 @@ KINDS = ("tool", "confirm", "error", "note", "screenshot", "thinking", "commenta
 # --- opt-out ----------------------------------------------------------------------------------------------
 
 
-async def allowed(user_id: str) -> bool:
-    """May this person's data be stored: they have a users row, no `os_analytics_off`, not deleted. A consistent
-    read, never cached; an error reads False."""
+async def _row(user_id: str) -> dict | None:
+    """The person's opt-out fields, consistent, never cached; None on an error."""
     try:
-        item = (
+        return (
             await run_in_thread(
                 get_table("users").get_item,
                 Key={"user_id": user_id},
@@ -277,8 +276,21 @@ async def allowed(user_id: str) -> bool:
         ).get("Item") or {}
     except Exception as e:  # noqa: BLE001 -- fail closed; the type only
         logger.warning("spark store opt-out read failed: %s", type(e).__name__)
-        return False
+        return None
+
+
+async def allowed(user_id: str) -> bool:
+    """May this person's data be stored: they have a users row, no `os_analytics_off`, not deleted. A consistent
+    read, never cached; an error reads False."""
+    item = await _row(user_id)
     return bool(item) and not item.get("os_analytics_off") and not item.get("os_deleted_at")
+
+
+async def opted_out(user_id: str) -> bool:
+    """Has this person turned usage data off or deleted their account. No row yet is not opted out (a person
+    signing in has no row until their account is read); an error reads True."""
+    item = await _row(user_id)
+    return item is None or bool(item.get("os_analytics_off") or item.get("os_deleted_at"))
 
 
 # --- write and delete ---------------------------------------------------------------------------------------

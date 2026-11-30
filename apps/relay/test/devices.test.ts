@@ -1,7 +1,7 @@
 import { exports } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import { connect, newUser, upgrade, URL_ } from './client';
-import { token } from './tokens';
+import { token, WEB } from './tokens';
 
 const A = 'device-aaaa';
 const B = 'device-bbbb';
@@ -28,6 +28,47 @@ describe('devices', () => {
     expect((await api(undefined, 'GET', '/os/devices')).status).toBe(401);
     expect((await api(undefined, 'PUT', `/os/devices/${A}`, body())).status).toBe(401);
     expect((await api(undefined, 'POST', '/os/link/send', { from: A, to: B, env: 'x' })).status).toBe(401);
+  });
+
+  it('a website session (web-origin azp) is refused on the device routes (401)', async () => {
+    const user = newUser();
+    const h = { Authorization: `Bearer ${await token({ sub: user, azp: WEB })}`, 'Content-Type': 'application/json' };
+    expect((await exports.default.fetch(`${URL_}/os/devices/${A}`, { method: 'PUT', headers: h, body: JSON.stringify(body()) })).status).toBe(401);
+    expect((await exports.default.fetch(`${URL_}/os/devices`, { headers: h })).status).toBe(401);
+    expect((await exports.default.fetch(`${URL_}/os/link/send`, { method: 'POST', headers: h, body: JSON.stringify({ from: A, to: B, env: 'x' }) })).status).toBe(401);
+    expect(await list(user)).toEqual([]);
+  });
+
+  it('a malformed escape in a path → 422, not 500', async () => {
+    const user = newUser();
+    expect((await api(user, 'PUT', '/os/devices/%E0%A4%A', body())).status).toBe(422);
+    expect((await api(user, 'DELETE', '/os/devices/%E0%A4%A')).status).toBe(422);
+    expect((await api(undefined, 'DELETE', '/internal/users/%E0%A4%A', undefined, { 'X-Relay-Secret': 'test-relay-secret' })).status).toBe(422);
+  });
+
+  it('a body whose Content-Length is over the limit → 413 before it is read', async () => {
+    const user = newUser();
+    const res = await exports.default.fetch(`${URL_}/os/link/send`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${await token({ sub: user })}`, 'Content-Type': 'application/json', 'Content-Length': String(10_000_000) },
+      body: '{}',
+    });
+    expect(res.status).toBe(413);
+  });
+
+  it('two users registering the same device id do not affect each other', async () => {
+    const u1 = newUser();
+    const u2 = newUser();
+    expect((await put(u1, A, body({ name: 'One' }))).status).toBe(200);
+    expect((await put(u2, A, body({ name: 'Two', publicKey: keyOf(9) }))).status).toBe(200);
+    expect(await list(u1)).toEqual([{ id: A, kind: 'phone', name: 'One', publicKey: KEY, online: false }]);
+    expect(await list(u2)).toEqual([{ id: A, kind: 'phone', name: 'Two', publicKey: keyOf(9), online: false }]);
+    const c1 = await connect(u1, A);
+    await c1.quiet(50);
+    expect((await list(u2))[0].online).toBe(false);
+    expect((await api(u2, 'DELETE', `/os/devices/${A}`)).status).toBe(204);
+    expect(await c1.quiet(100)).toEqual([]);
+    expect(await list(u1)).toHaveLength(1);
   });
 
   it('PUT creates a device and a second PUT updates it', async () => {

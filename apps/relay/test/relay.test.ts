@@ -1,9 +1,10 @@
 import { evictAllDurableObjects, evictDurableObject, listDurableObjectIds, runInDurableObject } from 'cloudflare:test';
 import { env, exports } from 'cloudflare:workers';
-import { describe, expect, it } from 'vitest';
-import { FRAME_MAX } from '../src/wire';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import worker from '../src/index';
+import { FRAME_MAX, SOCKET_MAX_AGE_MS } from '../src/wire';
 import { addDevice, Client, connect, newUser, upgrade, URL_ } from './client';
-import { token } from './tokens';
+import { jwks, token, WEB } from './tokens';
 
 const A = 'device-aaaa';
 const B = 'device-bbbb';
@@ -40,6 +41,24 @@ describe('connect', () => {
       headers: { Upgrade: 'websocket', 'X-Spark-Device': A, Authorization: `Bearer ${await token({ exp: Math.floor(Date.now() / 1000) - 60 })}` },
     });
     expect(res.status).toBe(401);
+  });
+
+  it('a website session (web-origin azp) cannot connect → 401', async () => {
+    const user = newUser();
+    await addDevice(user, A);
+    const res = await exports.default.fetch(`${URL_}/connect`, {
+      headers: { Upgrade: 'websocket', 'X-Spark-Device': A, Authorization: `Bearer ${await token({ sub: user, azp: WEB })}` },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('with Clerk unreachable and nothing cached, connect → 503', async () => {
+    jwks.down = true;
+    const req = new (Request<unknown, IncomingRequestCfProperties>)(`${URL_}/connect`, {
+      headers: { Upgrade: 'websocket', 'X-Spark-Device': A, Authorization: `Bearer ${await token({ iss: 'https://clerk-down.relay.test' })}` },
+    });
+    const res = await worker.fetch(req, { ...env, CLERK_ISSUER: 'https://clerk-down.relay.test' });
+    expect(res.status).toBe(503);
   });
 
   it('a bad device id → 400, no upgrade → 426', async () => {
@@ -149,6 +168,36 @@ describe('presence', () => {
     expect(await a.quiet(300)).toEqual([presence(B, true)]);
     a.send({ action: 'send', to: B, env: 'to the new one' });
     expect((await b2.waitFor(2))[1]).toEqual({ from: A, env: 'to the new one' });
+  });
+});
+
+describe('socket age', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('a socket older than SOCKET_MAX_AGE_MS is closed 4001 "sign in again" on its next frame, and the frame is not sent', async () => {
+    const { user, a, b } = await pair();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + SOCKET_MAX_AGE_MS - 60_000);
+    a.send({ action: 'send', to: B, env: 'still young' });
+    expect(await b.waitFor(1)).toEqual([{ from: A, env: 'still young' }]);
+    vi.setSystemTime(Date.now() + 120_000);
+    a.send({ action: 'send', to: B, env: 'too old' });
+    expect(await a.closed).toMatchObject({ code: 4001, reason: 'sign in again' });
+    expect(b.frames.map((f) => (f as { env?: string }).env)).not.toContain('too old');
+    // a fresh connect (fresh token) works at once
+    const a2 = await connect(user, A);
+    await a2.waitFor(1);
+  });
+
+  it('an old socket that only pings is closed 4001 at the object\'s next event', async () => {
+    const { user, a, b } = await pair();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + SOCKET_MAX_AGE_MS + 1_000);
+    b.send('{"action":"ping"}'); // the auto-response answers; the object does not run
+    await b.waitFor(1);
+    await connect(user, 'device-cccc').catch(() => undefined); // any event on the object: here a refused connect
+    expect(await a.closed).toMatchObject({ code: 4001 });
+    expect(await b.closed).toMatchObject({ code: 4001 });
   });
 });
 

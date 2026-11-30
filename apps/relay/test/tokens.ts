@@ -5,7 +5,8 @@ import { http, HttpResponse } from 'msw';
 
 export const network = setupNetwork();
 export const ISSUER = 'https://clerk.relay.test'; // vitest.config.ts gives the Worker the same CLERK_ISSUER
-export const PARTY = 'https://dev.thelightbulb.company';
+export const PARTY = 'spark-dev://renderer'; // the desktop app's renderer: the only azp the dev relay takes
+export const WEB = 'https://dev.thelightbulb.company'; // the website: refused by the relay
 export const KID = 'test-kid';
 
 const pair = (await crypto.subtle.generateKey(

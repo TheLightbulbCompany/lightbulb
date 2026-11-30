@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { verifySession } from '../src/auth';
-import { fetchesOf, ISSUER, jwks, PARTY, token } from './tokens';
+import { AuthUnavailable, verifySession } from '../src/auth';
+import { fetchesOf, ISSUER, jwks, PARTY, token, WEB } from './tokens';
 
-const parties = [PARTY, 'spark-dev://renderer'];
+const parties = [PARTY];
 let n = 0;
 /** A fresh issuer per test, so each test starts with an empty JWKS cache. */
 const fresh = () => `https://clerk-${++n}.relay.test`;
@@ -93,7 +93,7 @@ describe('verifySession', () => {
     expect(fetchesOf(issuer)).toBe(2);
   });
 
-  it('with Clerk unreachable a cached JWKS is used up to 15 minutes past its 5, then refused', async () => {
+  it('with Clerk unreachable a cached JWKS is used up to 15 minutes past its 5, then the check is unavailable', async () => {
     const issuer = fresh();
     const start = Date.now();
     let t = start;
@@ -103,12 +103,33 @@ describe('verifySession', () => {
     t = start + 19 * 60_000;
     expect(await verifySession(await token({ iss: issuer, exp: hour }), { issuer, parties, now })).toBeDefined();
     t = start + 21 * 60_000;
-    expect(await verifySession(await token({ iss: issuer, exp: hour }), { issuer, parties, now })).toBeUndefined();
+    await expect(verifySession(await token({ iss: issuer, exp: hour }), { issuer, parties, now })).rejects.toBeInstanceOf(AuthUnavailable);
   });
 
-  it('with Clerk unreachable and nothing cached the token is refused', async () => {
+  it('with Clerk unreachable and nothing cached the check is unavailable (not a refusal)', async () => {
     const issuer = fresh();
     jwks.down = true;
-    expect(await verifySession(await token({ iss: issuer, exp: hour }), { issuer, parties })).toBeUndefined();
+    await expect(verifySession(await token({ iss: issuer }), { issuer, parties })).rejects.toBeInstanceOf(AuthUnavailable);
+  });
+
+  it('failed refreshes back off: at most one fetch every 30 s', async () => {
+    const issuer = fresh();
+    let t = Date.now();
+    const now = () => t;
+    jwks.down = true;
+    for (let i = 0; i < 3; i++) await expect(verifySession(await token({ iss: issuer, exp: hour }), { issuer, parties, now })).rejects.toBeInstanceOf(AuthUnavailable);
+    expect(fetchesOf(issuer)).toBe(1);
+    t += 31_000;
+    jwks.down = false;
+    expect(await verifySession(await token({ iss: issuer, exp: hour }), { issuer, parties, now })).toEqual({ userId: 'user_a' });
+    expect(fetchesOf(issuer)).toBe(2);
+  });
+
+  it('an issuer configured with a trailing slash still works', async () => {
+    expect(await verifySession(await token(), { issuer: `${ISSUER}/`, parties })).toEqual({ userId: 'user_a' });
+  });
+
+  it('a website azp is refused when the list holds only the app', async () => {
+    expect(await verifySession(await token({ azp: WEB }), { issuer: ISSUER, parties })).toBeUndefined();
   });
 });

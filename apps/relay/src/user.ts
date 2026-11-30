@@ -2,9 +2,9 @@
 // held with the Hibernation API. A frame goes only to a device row of this same object, so another user's device
 // cannot be reached by construction. No timers or alarms: they would keep the object from hibernating.
 import { DurableObject } from 'cloudflare:workers';
-import { CLOSE, type Device, DEVICES_MAX, FLOOD_MAX, type In, type LinkSend, parseOut, PING, PONG, tooBig } from './wire';
+import { CLOSE, type Device, DEVICES_MAX, FLOOD_MAX, type In, type LinkSend, parseOut, PING, PONG, SOCKET_MAX_AGE_MS, tooBig } from './wire';
 
-type Attachment = { device: string; kind: string };
+type Attachment = { device: string; kind: string; at: number }; // at = connect time, ms
 
 export class UserRelay extends DurableObject<Env> {
   private counts = new WeakMap<WebSocket, { start: number; n: number }>(); // flood guard, in memory only
@@ -55,14 +55,27 @@ export class UserRelay extends DurableObject<Env> {
     console.warn(JSON.stringify({ ev, user: this.ctx.id.toString().slice(0, 16), ...f }));
   }
 
+  /**
+   * Close every socket older than SOCKET_MAX_AGE_MS (4001 "sign in again"). Runs at each event of the object; an
+   * auto-response runs no code, so a socket that only pings is closed at the object's next event, whoever causes it.
+   */
+  private expire() {
+    const now = Date.now();
+    for (const s of this.open()) {
+      const a = this.att(s);
+      if (a && now - a.at > SOCKET_MAX_AGE_MS) this.shut(s, CLOSE.SIGN_IN, 'sign in again');
+    }
+  }
+
   async fetch(req: Request): Promise<Response> {
+    this.expire();
     const device = req.headers.get('X-Spark-Device') ?? '';
     const row = this.row(device);
     if (!row) return new Response(null, { status: 403 });
     const older = this.ctx.getWebSockets(device);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [device]);
-    server.serializeAttachment({ device, kind: row.kind } satisfies Attachment);
+    server.serializeAttachment({ device, kind: row.kind, at: Date.now() } satisfies Attachment);
     for (const s of older) s.close(CLOSE.REPLACED, 'replaced');
     const rows = this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM devices WHERE id != ?', device).toArray();
     for (const { id } of rows) this.tell([server], { presence: { device: id, online: this.open(id).length > 0 } });
@@ -74,6 +87,7 @@ export class UserRelay extends DurableObject<Env> {
 
   /** false when the user already has DEVICES_MAX devices and this is a new one. */
   putDevice(id: string, d: Device): boolean {
+    this.expire();
     const sql = this.ctx.storage.sql;
     if (!this.row(id) && sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices').one().n >= DEVICES_MAX) return false;
     sql.exec(
@@ -86,6 +100,7 @@ export class UserRelay extends DurableObject<Env> {
   }
 
   listDevices(): { id: string; kind: string; name: string; publicKey: string; online: boolean }[] {
+    this.expire();
     return this.ctx.storage.sql
       .exec<{ id: string; kind: string; name: string; public_key: string }>('SELECT id, kind, name, public_key FROM devices ORDER BY id')
       .toArray()
@@ -93,11 +108,13 @@ export class UserRelay extends DurableObject<Env> {
   }
 
   deleteDevice(id: string): void {
+    this.expire();
     this.ctx.storage.sql.exec('DELETE FROM devices WHERE id = ?', id);
     for (const s of this.ctx.getWebSockets(id)) this.shut(s, CLOSE.REMOVED, 'removed');
   }
 
   linkSend(m: LinkSend): 'sent' | 'offline' | 'forbidden' {
+    this.expire();
     if (!this.row(m.from) || !this.row(m.to)) return 'forbidden';
     return this.deliver(m.from, m.to, m.env) ? 'sent' : 'offline';
   }
@@ -129,6 +146,8 @@ export class UserRelay extends DurableObject<Env> {
   }
 
   webSocketMessage(ws: WebSocket, m: string | ArrayBuffer): void {
+    this.expire();
+    if (ws.readyState !== WebSocket.OPEN) return; // just closed for its age: its frame is not sent
     const now = Date.now();
     const c = this.counts.get(ws);
     if (!c || now - c.start >= 1000) this.counts.set(ws, { start: now, n: 1 });

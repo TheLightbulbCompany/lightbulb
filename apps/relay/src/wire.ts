@@ -7,7 +7,9 @@ export const PONG = '{"pong":true}';
 export const DEVICE_ID = /^[A-Za-z0-9-]{8,64}$/;
 export const FLOOD_MAX = 100; // frames per socket per second; more closes it (CLOSE.FLOOD)
 
-export const CLOSE = { REPLACED: 4000, REMOVED: 4003, FLOOD: 4008, TOO_BIG: 1009 } as const;
+export const CLOSE = { REPLACED: 4000, SIGN_IN: 4001, REMOVED: 4003, FLOOD: 4008, TOO_BIG: 1009 } as const;
+/** A socket outlives its token, so after this long it is closed (CLOSE.SIGN_IN) and the client reconnects signed in. */
+export const SOCKET_MAX_AGE_MS = 3_600_000;
 
 export type Out = { action: 'send'; to: string; env: string; notify?: string };
 export type In = { from: string; env: string } | { presence: { device: string; online: boolean } } | { offline: string; notified?: boolean };

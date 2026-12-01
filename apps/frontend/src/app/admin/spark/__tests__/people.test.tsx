@@ -15,6 +15,7 @@ describe("Spark People", () => {
 
   it("shows available traces alongside missing and corrupt ones", () => {
     render(<TraceViewer selected="dlg_missing" taskHref={() => "/spark"} traces={{ partial: true, tasks: [
+      { task_id: "expired-object", error: "missing", upload_day: "2026-12-01" },
       { task_id: "corrupt", error: "unreadable", upload_day: "2026-12-01" },
       {
         task_id: "dlg_fixture", status: "failed", upload_day: "2026-12-01", detail_partial: false, started: "2026-11-30T00:00:00Z", duration_ms: 50,
@@ -23,6 +24,7 @@ describe("Spark People", () => {
       },
     ] }} />);
     expect(screen.getByText(/nearby upload days checked/)).toBeInTheDocument();
+    expect(screen.getByText("Trace file was removed expired-object")).toBeInTheDocument();
     expect(screen.getByText(/Unreadable trace file/)).toBeInTheDocument();
     expect(screen.getByText(/Trace results are partial/)).toBeInTheDocument();
     expect(screen.getByText("failed")).toHaveClass("text-destructive");

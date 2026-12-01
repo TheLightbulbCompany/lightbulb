@@ -16,7 +16,7 @@ export function TraceViewer({ traces, selected, exactUpload, taskHref }: {
   return (
     <Card title="Task traces">
       {traces === null ? <p className="text-sm text-muted-foreground">Trace store unavailable.</p> : null}
-      {traces?.partial ? <p className="text-sm text-muted-foreground">Trace results are partial. The read limit or an unreadable file may affect coverage.</p> : null}
+      {traces?.partial ? <p className="text-sm text-muted-foreground">Trace results are partial. The read limit, missing files, or unreadable files may affect coverage.</p> : null}
       {traces && selected && !found ? (
         <p className="text-sm text-muted-foreground">This task was not found {exactUpload ? "on this UTC upload day" : "in the nearby upload days checked"}.</p>
       ) : null}
@@ -25,7 +25,7 @@ export function TraceViewer({ traces, selected, exactUpload, taskHref }: {
       ) : null}
       <div className="divide-y divide-border">
         {traces?.tasks.map((trace) => "error" in trace ? (
-          <p className="py-2 text-sm text-muted-foreground" key={trace.task_id}>Unreadable trace file {trace.task_id}</p>
+          <p className="py-2 text-sm text-muted-foreground" key={trace.task_id}>{trace.error === "missing" ? "Trace file was removed" : "Unreadable trace file"} {trace.task_id}</p>
         ) : (
           <div className="py-2 text-sm" key={trace.task_id}>
             <div className="break-words">

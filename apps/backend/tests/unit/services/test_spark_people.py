@@ -1,7 +1,10 @@
 import gzip
 import json
+import re
+import sqlite3
 from datetime import date, datetime, timezone
 from hashlib import sha256
+from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -220,9 +223,35 @@ async def test_listed_trace_reopens_with_busy_nearby_partitions(monkeypatch):
     listing.assert_called_once_with(f"data/traces/{user}/{day}/", 200)
 
 
-async def test_s3_permission_error_is_not_a_corrupt_trace(monkeypatch):
+async def test_trace_survives_a_file_deleted_after_listing(monkeypatch):
+    day = "2026-11-30"
+    prefix = f"data/traces/user_Test/{day}/"
     client = Mock()
-    client.get_object.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+    client.list_objects_v2.return_value = {
+        "Contents": [{"Key": prefix + name} for name in ("deleted.jsonl.gz", "kept.jsonl.gz")]
+    }
+
+    def get_object(**kwargs):
+        if kwargs["Key"].endswith("deleted.jsonl.gz"):
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": BytesIO(b"trace")}
+
+    client.get_object.side_effect = get_object
+    monkeypatch.setattr(spark_people.spark_store, "_client", lambda: client)
+    monkeypatch.setattr(spark_people, "parse_object", lambda raw, obj: [{"task_id": "task_kept", "spans": []}])
+
+    result = await spark_people.traces("user_Test", day, "task_kept", exact_upload=True)
+    assert {task["task_id"]: task.get("error") for task in result["tasks"]} == {
+        "task_kept": None,
+        "deleted": "missing",
+    }
+    assert result["partial"] is True
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "NoSuchBucket", "ServiceUnavailable"])
+async def test_s3_store_errors_are_not_partial_trace_reads(monkeypatch, code):
+    client = Mock()
+    client.get_object.side_effect = ClientError({"Error": {"Code": code}}, "GetObject")
     monkeypatch.setattr(spark_people.spark_store, "_client", lambda: client)
     with pytest.raises(ClientError):
         await spark_people._read_keys(["data/traces/user_Test/2026-11-30/trace"])
@@ -249,21 +278,54 @@ async def test_recent_sample_walks_past_excluded_and_stale_prefixes(monkeypatch)
                 "IsTruncated": True,
                 "NextContinuationToken": "more",
             }
+        if path == f"{outside}{today}/":
+            return {"Contents": [{"Key": key, "LastModified": today}]}
         assert path in (outside, f"{prefix}user_Stale/")
-        assert opts == {"StartAfter": f"{path}2026-11-25/"}
-        return {"Contents": [{"Key": key, "LastModified": today}]} if path == outside else {}
+        assert opts == {"Delimiter": "/", "StartAfter": f"{path}2026-11-25"}
+        return {"CommonPrefixes": [{"Prefix": f"{outside}{today}/"}]} if path == outside else {}
 
     monkeypatch.setattr(spark_people, "_list", listing)
     assert await spark_people._recent_keys(today, frozenset({"user_TeamEmail"}), None) == ([key], False, None)
 
 
-@pytest.mark.parametrize("unavailable", ["stripe", "events"])
+async def test_busy_older_upload_day_cannot_hide_newer_files(monkeypatch):
+    today = date(2026, 12, 1)
+    root = "data/traces/"
+    person = f"{root}user_Test/"
+    older, newer = f"{person}2026-11-25/", f"{person}{today}/"
+    old_files = [{"Key": f"{older}{n:03}", "LastModified": today} for n in range(200)]
+    newest = {"Key": f"{newer}one", "LastModified": date(2026, 11, 30)}
+
+    def list_objects(prefix, limit, **options):
+        if prefix == root:
+            return {"CommonPrefixes": [{"Prefix": person}]}
+        if prefix == person and options.get("Delimiter"):
+            return {"CommonPrefixes": [{"Prefix": older}, {"Prefix": newer}]}
+        if prefix == person:
+            return {"Contents": old_files, "IsTruncated": True}
+        return {"Contents": ([newest] if prefix == newer else old_files)[:limit], "IsTruncated": prefix == older}
+
+    listing = Mock(side_effect=list_objects)
+    monkeypatch.setattr(spark_people, "_list", listing)
+
+    keys, partial, resume = await spark_people._recent_keys(today, None, None)
+    assert keys[0] == newest["Key"]
+    assert len(keys) == 200
+    assert partial is True
+    assert resume is None
+    assert [call.args[0] for call in listing.call_args_list] == [root, person, newer, older]
+
+
+@pytest.mark.parametrize("unavailable", ["stripe", "events", "ownership"])
 async def test_partial_timeline_resumes_the_same_cursor_after_recovery(monkeypatch, unavailable):
     at = int(datetime.now(timezone.utc).timestamp())
     uid = "user_Test"
     monkeypatch.setattr(spark_people, "_row", AsyncMock(return_value={"user_id": uid, "os_created_at": at - 500}))
     events = [((at - n) * spark_people.MICROS, f"e{n}", "task_started", "", None) for n in range(51)]
     stripe = spark_people.spark_money.StripeFacts([], [{"user_id": uid, "paid_at": at, "amount_usd": 5}], [])
+    monkeypatch.setattr(spark_people.spark_accounts, "account_rows", AsyncMock(return_value=[]))
+    install_read = AsyncMock(side_effect=[([], "timeout") if unavailable == "ownership" else ([], None), ([], None)])
+    monkeypatch.setattr(spark_people, "_timeline_installs", install_read)
     event_read = AsyncMock(side_effect=[([], "timeout") if unavailable == "events" else (events, None), (events, None)])
     stripe_read = AsyncMock(side_effect=[None if unavailable == "stripe" else stripe, stripe])
     monkeypatch.setattr(spark_people, "_events", event_read)
@@ -272,11 +334,75 @@ async def test_partial_timeline_resumes_the_same_cursor_after_recovery(monkeypat
     before = f"{(at + 1) * spark_people.MICROS}:e1"
     partial = await spark_people.person(uid, before)
     assert partial["next_before"] is None
-    assert (partial["events_error"] is not None) == (unavailable == "events")
+    assert (partial["events_error"] is not None) == (unavailable != "stripe")
+    if unavailable == "ownership":
+        assert any(event["kind"] == "task_started" for event in partial["timeline"])
+        assert event_read.await_args.args[2] == []
     recovered = await spark_people.person(uid, before)
     assert recovered["next_before"]
     assert recovered["timeline"][0]["label"] == "Payment received"
     assert [call.args[1] for call in event_read.await_args_list] == [before, before]
+
+
+async def test_person_recovers_exclusive_alias_activity_and_rejects_dynamo_conflicts(monkeypatch):
+    uid = "user_Test"
+    alias, shared, other, claimed, refused, merged = [f"00000000-0000-4000-a000-00000000000{n}" for n in range(6)]
+    row = {"user_id": uid, "os_created_at": 1, "os_install_ids": {shared}}
+    monkeypatch.setattr(spark_people, "_row", AsyncMock(return_value=row))
+    monkeypatch.setattr(
+        spark_people.spark_accounts,
+        "account_rows",
+        AsyncMock(return_value=[row, {"user_id": "user_Other", "os_install_ids": {shared, other}}]),
+    )
+    monkeypatch.setattr(
+        spark_people.spark_money,
+        "stripe_facts",
+        AsyncMock(return_value=spark_people.spark_money.StripeFacts([], [], [])),
+    )
+
+    async def endpoint(stem, sql, *, variable, **kwargs):
+        if stem.endswith("_timeline_installs"):
+            # Execute the ownership predicate with synthetic rows. Translate the
+            # HogQL property access and bound string to SQLite equivalents.
+            with sqlite3.connect(":memory:") as db:
+                db.create_function("startsWith", 2, str.startswith)
+                db.create_function("match", 2, lambda value, pattern: bool(re.fullmatch(pattern, value)))
+                db.create_function("toString", 1, lambda value: value or "")
+                db.create_function("if", 3, lambda test, yes, no: yes if test else no)
+                db.execute("create table person_distinct_ids (person_id text, distinct_id text)")
+                db.executemany(
+                    "insert into person_distinct_ids values (?, ?)",
+                    [("mine", identity) for identity in (uid, alias, shared, other, claimed, refused, merged)]
+                    + [("different", "user_Merged"), ("different", merged)],
+                )
+                db.execute("create table events (event text, distinct_id text, properties text)")
+                db.executemany(
+                    "insert into events values (?, ?, ?)",
+                    [
+                        ("app_opened", "user_OverCap", json.dumps({"product": "spark", "install_id": claimed})),
+                        ("$create_alias", "user_Refused", json.dumps({"alias": refused})),
+                    ],
+                )
+                user, known = variable[2].split("|")
+                query = sql.replace(
+                    f"arrayJoin(splitByChar(',', splitByChar('|', {{variables.{variable[0]}}})[2])) as install_id",
+                    "value as install_id from json_each(:known)",
+                ).replace(f"splitByChar('|', {{variables.{variable[0]}}})[1]", ":user")
+                query = re.sub(r"properties\.([a-z_]+)", r"json_extract(properties, '$.\1')", query)
+                results = db.execute(query, {"user": user, "known": json.dumps(known.split(","))}).fetchall()
+        else:
+            assert variable[2].split("|")[-1] == alias
+            assert "event in ('app_first_launch', 'app_opened')" in sql
+            results = [
+                [at, f"e{at}", kind, *([None] * 10)]
+                for at, kind in [(3_000_000, "app_opened"), (2_000_000, "app_first_launch")]
+            ]
+        return {"error": None, "stubbed": False, "results": results}
+
+    monkeypatch.setattr(spark_people.posthog_admin, "endpoint", endpoint)
+    result = await spark_people.person(uid, None)
+    assert [event["kind"] for event in result["timeline"]] == ["app_opened", "app_first_launch", "account"]
+    assert result["events_error"] is None
 
 
 async def test_person_binds_only_current_single_owner_install_and_shows_all_subscription_changes(monkeypatch):
@@ -295,6 +421,8 @@ async def test_person_binds_only_current_single_owner_install_and_shows_all_subs
             ]
         ),
     )
+    install_read = AsyncMock(return_value=([mine], None))
+    monkeypatch.setattr(spark_people, "_timeline_installs", install_read)
     event_read = AsyncMock(return_value=([], None))
     monkeypatch.setattr(spark_people, "_events", event_read)
     subs = [
@@ -305,6 +433,7 @@ async def test_person_binds_only_current_single_owner_install_and_shows_all_subs
     monkeypatch.setattr(spark_people.spark_money, "stripe_facts", AsyncMock(return_value=stripe))
 
     result = await spark_people.person(uid, None)
+    install_read.assert_awaited_once_with(uid, [mine])
     event_read.assert_awaited_once_with(uid, None, [mine])
     assert result["stripe"]["status"] == "active"
     assert result["stripe"]["payments"] == []

@@ -278,7 +278,7 @@ type TaskTrace = TraceSummary & {
   detail_partial: boolean;
 };
 
-export type Trace = TraceSummary | TaskTrace | { task_id: string; upload_day: string; error: "unreadable" };
+export type Trace = TraceSummary | TaskTrace | { task_id: string; upload_day: string; error: "unreadable" | "missing" };
 export type Traces = { tasks: Trace[]; partial: boolean };
 
 export function searchSparkPeople(token: string, email: string, team: boolean) {

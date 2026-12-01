@@ -23,10 +23,12 @@ from core.services.ops.growth import _hogql_filter
 
 USER_ID = r"^user_[A-Za-z0-9]+$"
 TASK_ID = r"^[A-Za-z0-9_-]{1,128}$"
+INSTALL_ID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 DAY = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
 CURSOR = r"^[0-9]{1,17}:[a-z0-9-]{1,48}$"
 PAGE = 50
 OBJECTS = 200
+MAX_INSTALLS = 200
 MAX_SPANS = 200
 MAX_BYTES = 8 * 1024 * 1024
 MICROS = 1_000_000
@@ -76,6 +78,63 @@ _DURATION_BUCKETS = {
 }
 
 
+async def _timeline_installs(user_id: str, known: list[str]) -> tuple[list[str], str | None]:
+    environment = settings.ENVIRONMENT if settings.ENVIRONMENT in ("dev", "prod") else "local"
+    variable = "spark_timeline_owner"
+    args = f"splitByChar('|', {{variables.{variable}}})"
+    uid = f"{args}[1]"
+    # Check raw Clerk IDs as well as current aliases. PostHog can reject a competing alias,
+    # and the users table can omit a claimant once its install set fills. Check retained
+    # claims across environments because they share a PostHog project and alias namespace.
+    sql = f"""
+        with other_people as (
+            select person_id from person_distinct_ids
+            where startsWith(distinct_id, 'user_') and distinct_id != {uid}
+        ), candidates as (
+            select distinct_id as install_id from person_distinct_ids
+            where person_id in (select person_id from person_distinct_ids where distinct_id = {uid})
+            union all
+            select arrayJoin(splitByChar(',', {args}[2])) as install_id
+        )
+        select distinct install_id from candidates
+        where match(install_id, '{INSTALL_ID}')
+          and install_id not in (
+            select distinct_id from person_distinct_ids where person_id in (select person_id from other_people)
+          )
+          and install_id not in (
+            select claimed from (
+                select if(event = '$create_alias', toString(properties.alias), toString(properties.install_id)) as claimed
+                from events
+                where distinct_id != {uid}
+                  and (event = '$create_alias' or (properties.product = 'spark' and startsWith(distinct_id, 'user_')))
+            ) where claimed in (select install_id from candidates)
+          )
+        order by install_id limit {MAX_INSTALLS + 1}
+    """
+    try:
+        result = await asyncio.wait_for(
+            posthog_admin.endpoint(
+                f"spark_{environment}_timeline_installs",
+                sql,
+                timeout_s=8,
+                variable=(variable, "|", f"{user_id}|{','.join(known)}"),
+            ),
+            timeout=12,
+        )
+        if result["error"] or result["stubbed"]:
+            return [], result["error"] or "unconfigured"
+        if len(result["results"]) > MAX_INSTALLS:
+            return [], "install_ownership_limit"
+        installs = [install for (install,) in result["results"]]
+        if any(not re.fullmatch(INSTALL_ID, install) for install in installs):
+            return [], "invalid_response"
+        return installs, None
+    except TimeoutError:
+        return [], "timeout"
+    except (ValueError, TypeError, KeyError):
+        return [], "invalid_response"
+
+
 async def _events(user_id: str, before: str | None, install_ids: list[str]) -> tuple[list, str | None]:
     # Bind identity and cursor through one saved endpoint, without persisting user-specific SQL.
     if not re.fullmatch(USER_ID, user_id) or (before is not None and not re.fullmatch(CURSOR, before)):
@@ -97,7 +156,7 @@ async def _events(user_id: str, before: str | None, install_ids: list[str]) -> t
         where {_hogql_filter(settings.ENVIRONMENT)} and properties.product = 'spark'
           and notEmpty({args}[1]) and event in ({names}) and (
             distinct_id = {args}[1] or
-            (event = 'app_first_launch' and distinct_id = toString(properties.install_id)
+            (event in ('app_first_launch', 'app_opened') and distinct_id = toString(properties.install_id)
              and has(splitByChar(',', {args}[4]), distinct_id))
         ) and ({epoch}, {key}) < (toInt64({args}[2]), {args}[3])
         order by at_us desc, event_key desc limit {PAGE + 1}
@@ -191,18 +250,29 @@ async def person(user_id: str, before: str | None, include_team: bool = False) -
             return None
 
     async def person_events():
-        install_ids = []
-        if row.get("os_install_ids"):
-            try:
-                linked = await asyncio.wait_for(spark_accounts.account_rows(consistent=True), timeout=5)
-            except (BotoCoreError, ClientError, TimeoutError):
-                return [], "install_ownership_unavailable"
-            install_ids = sorted(
-                install_id
-                for install_id, owner in spark_accounts.install_owners(linked).items()
-                if owner["user_id"] == user_id and install_id in row["os_install_ids"]
+        try:
+            linked = await asyncio.wait_for(spark_accounts.account_rows(consistent=True), timeout=5)
+        except (BotoCoreError, ClientError, TimeoutError):
+            installs, ownership_error = [], "install_ownership_unavailable"
+        else:
+            # Keep every other account's claims, including shared installs and team accounts.
+            blocked = {
+                install
+                for account in linked
+                if account["user_id"] != user_id
+                for install in account.get("os_install_ids") or ()
+            }
+            known = sorted(
+                install
+                for install in row.get("os_install_ids") or ()
+                if isinstance(install, str) and re.fullmatch(INSTALL_ID, install) and install not in blocked
             )
-        return await _events(user_id, before, install_ids)
+            installs, ownership_error = await _timeline_installs(user_id, known)
+            installs = [install for install in installs if install not in blocked]
+        # Anonymous events carry no account. The sources are read independently, and
+        # pending, unreported or expired/deleted claims may be absent from both.
+        events, error = await _events(user_id, before, installs)
+        return events, error or ownership_error
 
     (events, events_error), stripe = await asyncio.gather(person_events(), stripe_snapshot())
     facts = [(accounts[0]["created"] * MICROS, "a0", "account", "Created Spark account", "")]
@@ -353,6 +423,10 @@ def _read_object(key: str) -> list[dict]:
         if len(raw) > MAX_BYTES:
             raise ValueError("invalid trace size")
         return parse_object(raw, object_id)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "NoSuchKey":
+            raise
+        return [{"task_id": object_id, "error": "missing"}]
     except ValueError:
         return [{"task_id": object_id, "error": "unreadable"}]
 
@@ -418,6 +492,32 @@ async def traces(user_id: str, day: str, selected: str | None = None, *, exact_u
     return {"tasks": tasks[:OBJECTS], "partial": partial}
 
 
+async def _person_sample(prefix: str, first: date, today: date) -> tuple[list[dict], bool]:
+    # S3 orders keys lexically. Discover upload days in one bounded listing, then spend
+    # this person's budget on the newest days. A busy day still yields a key-order sample.
+    day_count = (today - first).days + 1
+    # StartAfter excludes equal CommonPrefixes, including the first day if it ends in "/".
+    days = await _list_async(prefix, day_count, Delimiter="/", StartAfter=f"{prefix}{first}")
+    partitions = sorted(
+        (
+            item["Prefix"]
+            for item in days.get("CommonPrefixes", [])
+            if str(first) <= item["Prefix"].rstrip("/").rsplit("/", 1)[-1] <= str(today)
+        ),
+        reverse=True,
+    )
+    items = []
+    capped = days.get("IsTruncated", False)
+    for partition in partitions:
+        if len(items) == OBJECTS:
+            return items, True
+        page = await _list_async(partition, OBJECTS - len(items))
+        items.extend(page.get("Contents", []))
+        if page.get("IsTruncated"):
+            return items, True
+    return items, capped
+
+
 async def _recent_keys(
     today: date, excluded: frozenset[str] | None, start_after: str | None
 ) -> tuple[list[str], bool, str | None]:
@@ -439,16 +539,10 @@ async def _recent_keys(
                 for prefix in prefixes
                 if (user_id := prefix.split("/")[-2]) not in excluded and not spark_accounts.is_team(user_id)
             ]
-        pages = await asyncio.gather(
-            *(_list_async(prefix, OBJECTS, StartAfter=f"{prefix}{first}/") for prefix in prefixes)
-        )
-        keys.extend(
-            item
-            for page in pages
-            for item in page.get("Contents", [])
-            if str(first) <= item["Key"].split("/")[-2] <= str(today)
-        )
-        capped |= any(page.get("IsTruncated", False) for page in pages)
+        samples = await asyncio.gather(*(_person_sample(prefix, first, today) for prefix in prefixes))
+        for items, partial in samples:
+            keys.extend(items)
+            capped |= partial
         token = people.get("NextContinuationToken")
         if not token:
             capped |= people.get("IsTruncated", False)
@@ -457,7 +551,7 @@ async def _recent_keys(
         options = {"ContinuationToken": token}
     else:
         capped = True
-    keys.sort(key=lambda item: (item["LastModified"], item["Key"]), reverse=True)
+    keys.sort(key=lambda item: (item["Key"].split("/")[-2], item["LastModified"], item["Key"]), reverse=True)
     return [item["Key"] for item in keys[:OBJECTS]], capped or len(keys) > OBJECTS, resume
 
 

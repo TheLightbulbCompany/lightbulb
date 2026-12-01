@@ -80,8 +80,8 @@ export function People({
             </dl>
           </Card>
           <Card title="Timeline">
-            <p className="text-sm text-muted-foreground">Anonymous installs appear when linked to a single account.</p>
-            {history.events_error ? <p className="text-sm text-muted-foreground">PostHog events are unavailable ({history.events_error}).</p> : null}
+            <p className="text-sm text-muted-foreground">Anonymous launches and opens appear when available records link the install to a single account.</p>
+            {history.events_error ? <p className="text-sm text-muted-foreground">Event history is incomplete ({history.events_error}).</p> : null}
             {history.stripe ? <p className="text-sm text-muted-foreground">Payments and refunds since {history.stripe.since} UTC.</p> : null}
             {history.stripe === null ? <p className="text-sm text-muted-foreground">Stripe history is unavailable.</p> : null}
             {history.timeline.length === 0 ? <p className="text-sm text-muted-foreground">No activity in this page.</p> : null}
@@ -135,7 +135,7 @@ export function ToolUsage({ data }: { data: TopTools | null }) {
       <p className="mb-2 text-sm text-muted-foreground">Tool calls in traces uploaded over the last seven UTC days.</p>
       {data === null ? <p className="text-sm">Tool usage is unavailable.</p> : (
         <>
-          {data.partial ? <p className="mb-2 text-sm text-muted-foreground">Counts reflect a partial set of trace files.</p> : null}
+          {data.partial ? <p className="mb-2 text-sm text-muted-foreground">Counts reflect a partial set of trace files. The sample prioritizes recent upload days and reads up to 200 files.</p> : null}
           {data.tools.length ? (
             <ul className="divide-y divide-border text-sm">
               {data.tools.map(({ name, count }) => (

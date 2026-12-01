@@ -78,7 +78,7 @@ def install(
 
 def _rows(**over):
     names = (
-        "doers_weekly doers_7d installs success_weekly success_version success_provider problems downloads"
+        "doers_weekly doers_7d installs success_provider problems downloads"
         " voice_monthly subs setup_steps tasks_unfinished signals trials invites"
     )
     return {**{k: [] for k in names.split()}, **over}
@@ -205,7 +205,7 @@ def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account(
 def test_queries_define_human_task_and_bound_scans():
     qs = sm.build_queries()
     assert len(qs) <= 20  # legacy queries plus conversations, voice cost, Quality and Growth
-    for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version", "quality"):
+    for name in ("doers_weekly", "doers_7d", "quality"):
         assert "!= 'automation'" in qs[name], name
     assert ">= 2" in qs["doers_weekly"] and "uniq(toDate(toTimeZone(timestamp, 'UTC')))" in qs["doers_weekly"]
     assert "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)" in qs["doers_weekly"]
@@ -216,7 +216,7 @@ def test_queries_define_human_task_and_bound_scans():
         else:
             assert "timestamp >= now() - interval" in q, name
         assert "health" not in q
-    assert "seen_events" not in qs
+    assert not ({"seen_events", "success_weekly", "success_version"} & qs.keys())
 
 
 def test_automation_makes_no_doer_but_derive_counts_what_sql_returns():
@@ -285,7 +285,6 @@ def test_funnel_people_and_furthest_step():
 def test_success_problems_and_brain_unavailable():
     d = sm.derive(
         _rows(
-            success_weekly=[["2026-11-23", "mac", 9, 1]],
             success_provider=[["claude", 4, 4]],
             problems=[
                 ["task_failed", "auth", 5, 0],
@@ -296,7 +295,6 @@ def test_success_problems_and_brain_unavailable():
         ),
         NOW,
     )
-    assert d["success"]["weekly"][0]["success"] == {"k": 9, "n": 10}
     assert d["success"]["by_provider"] == [{"key": "claude", "success": {"k": 4, "n": 8}}]
     assert d["success"]["failed_reasons"] == [{"key": "auth", "count": 5}]
     assert [k["key"] for k in d["success"]["problem_kinds"]] == ["brain.unavailable", "crash"]
@@ -652,7 +650,7 @@ def test_signals_query_reads_the_new_events_and_never_feeds_the_doer_or_success_
     assert "interval 30 day" in q
     assert "!= 'automation'" in q  # started n counts human tasks only
     assert "properties.how" in q and "properties.feature" in q
-    for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version", "success_provider"):
+    for name in ("doers_weekly", "doers_7d", "success_provider"):
         for e in ("task_stopped", "automation_fired", "feature_used"):
             assert e not in qs[name], (name, e)
 

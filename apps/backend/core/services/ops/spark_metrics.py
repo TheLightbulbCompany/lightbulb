@@ -63,8 +63,6 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "doers_weekly": ("wad",),
     "doers_7d": ("wad",),
     "installs": ("cohorts", "funnel", "channels", "people", "time_to_first_task", "heard_from", "truncated"),
-    "success_weekly": ("success",),
-    "success_version": ("success",),
     "success_provider": ("success",),
     "problems": ("success", "brain_unavailable_installs_24h"),
     "quality": ("quality",),
@@ -149,7 +147,6 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
     plat = "coalesce(nullIf(toString(properties.platform), ''), 'unknown')"
     ver = "coalesce(nullIf(toString(properties.app_version), ''), 'unknown')"
     tasks = "event in ('task_completed', 'task_failed')"
-    kn = f"countIf({human}) as done, countIf(event = 'task_failed') as failed"
     h = _human("e.")
     after = "e.timestamp >= l.launch"
     e_day = "toDate(toTimeZone(e.timestamp, 'UTC'))"
@@ -213,14 +210,7 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
               on l.person_id = e.person_id
             group by l.person_id, l.launch, l.platform, l.version, l.has_account, p.channel, p.email, p.heard
             order by l.launch desc limit {INSTALL_CAP}""",
-        # Task success = human task_completed / (human task_completed + task_failed): weekly by platform,
-        # by app_version (30d) and by brain provider (30d; latest brain_chosen per person, any age <= 180d).
-        "success_weekly": f"""
-            select {_UTC_WEEK} as wk, {plat} as k, {kn} from events
-            where {tasks} and {wa} and timestamp >= now() - interval {WEEKS} week group by wk, k limit 500""",
-        "success_version": f"""
-            select {ver} as k, {kn} from events
-            where {tasks} and {wa} and timestamp >= now() - interval 30 day group by k limit 500""",
+        # Legacy Usage brain breakdown over 30 days, keyed by the latest brain choice.
         "success_provider": f"""
             select coalesce(nullIf(p.provider, ''), 'unknown') as k, countIf({_human("t.")}), countIf(t.event = 'task_failed')
             from (select person_id, event, properties from events where {tasks} and {wa}
@@ -848,16 +838,6 @@ def derive(
         },
         "cohorts": cohort_rows,
         "success": {
-            "weekly": [
-                {
-                    "week": wk_of(w),
-                    "partial": wk_of(w) == cur,
-                    "platform": str(k),
-                    "success": kn(int(d), int(d) + int(f)),
-                }
-                for w, k, d, f in sorted(rows["success_weekly"], key=lambda r: str(r[0]))
-            ],
-            "by_version": success("success_version"),
             "by_provider": success("success_provider"),
             "failed_reasons": top("task_failed"),
             "problem_kinds": top("problem_raised"),

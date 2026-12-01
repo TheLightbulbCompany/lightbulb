@@ -455,7 +455,7 @@ async def test_the_brains_timings_are_stored_on_the_task_row_only_when_sent(stor
     assert "first_thinking_ms" not in store.steps[1]
 
 
-async def test_an_old_app_body_still_stores_the_same_row_shape(store):
+async def test_an_old_app_body_still_stores_the_expected_row_fields(store):
     await post(payload(task=task("failed", steps=[step()])))
     assert set(store.steps[1]) == {
         "row_id", "ts", "user_id", "task_id", "session_id", "source", "automation_id", "step_no", "kind", "tool",

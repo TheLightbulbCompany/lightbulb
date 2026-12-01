@@ -1,6 +1,6 @@
 import { Card } from "@/components/admin/Card";
 
-import type { SparkData, Usage as UsageData } from "../_lib/api";
+import type { SparkData, SparkQuality, Usage as UsageData } from "../_lib/api";
 import { kn, Table } from "./sections";
 
 const count = new Intl.NumberFormat("en-US");
@@ -113,11 +113,11 @@ function ConversationCharts({ data }: { data: UsageData }) {
 export function Usage({
   activity,
   features,
-  providers,
+  quality,
 }: {
   activity: UsageData | null;
   features: SparkData["signals"]["features"] | undefined;
-  providers: SparkData["success"]["by_provider"] | undefined;
+  quality: SparkQuality | undefined;
 }) {
   return (
     <>
@@ -149,10 +149,14 @@ export function Usage({
           ) : <p className="text-sm text-muted-foreground">{features === undefined ? "Couldn't load features." : "No feature activity in these periods."}</p>}
         </Card>
         <Card title="Brains" className="min-w-0 [&_table]:text-sm">
-          <p className="mb-3 text-sm text-muted-foreground">Tasks in the last 30 days, grouped by each person’s latest brain choice in the last 180 days.</p>
-          {providers?.length ? (
-            <Table head={["Provider", "Task success"]} rows={providers.map((provider) => [provider.key, kn(provider.success)])} />
-          ) : <p className="text-sm text-muted-foreground">{providers === undefined ? "Couldn't load brains." : "No task activity in this period."}</p>}
+          {quality ? (
+            <p className="mb-3 text-sm text-muted-foreground">
+              Last {quality.days} days. Success uses the provider recorded on each task outcome, as in Quality.
+            </p>
+          ) : null}
+          {quality?.by_provider.length ? (
+            <Table head={["Provider", "Task success"]} rows={quality.by_provider.map((provider) => [provider.key, kn(provider.success)])} />
+          ) : <p className="text-sm text-muted-foreground">{quality === undefined ? "Couldn't load brains." : "No task activity in this period."}</p>}
         </Card>
       </div>
     </>

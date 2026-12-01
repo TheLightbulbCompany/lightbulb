@@ -3,8 +3,16 @@ import { renderToString } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getSpark = vi.fn();
+const getSparkPerson = vi.fn();
+const getSparkTraces = vi.fn();
+const getSparkTools = vi.fn();
 vi.mock("@clerk/nextjs/server", () => ({ auth: async () => ({ getToken: async () => "t" }) }));
-vi.mock("../../_lib/api", () => ({ getSpark: (...a: unknown[]) => getSpark(...a) }));
+vi.mock("../../_lib/api", () => ({
+  getSpark: (...a: unknown[]) => getSpark(...a),
+  getSparkPerson: (...a: unknown[]) => getSparkPerson(...a),
+  getSparkTraces: (...a: unknown[]) => getSparkTraces(...a),
+  getSparkTools: (...a: unknown[]) => getSparkTools(...a),
+}));
 vi.mock("../charts", () => ({ DoersChart: () => null, WeeklyPeopleChart: () => null }));
 vi.mock(import("../sections"), async (importOriginal) => {
   const stub = (name: string) => {
@@ -15,7 +23,7 @@ vi.mock(import("../sections"), async (importOriginal) => {
   return {
     ...(await importOriginal()),
     ...Object.fromEntries(
-      ["Channels", "Cohorts", "Funnel", "Headline", "Invites", "People", "Reliability", "Setup", "Signals", "Sources"].map((n) => [n, stub(n)]),
+      ["Cohorts", "Headline", "Invites", "People"].map((n) => [n, stub(n)]),
     ),
   };
 });
@@ -92,30 +100,85 @@ describe("spark page", () => {
     expect(toggle.form?.getAttribute("action")).toBe("/spark");
     expect(new FormData(toggle.form!).get("tab")).toBe("growth");
     expect(new FormData(toggle.form!).get("days")).toBe("30");
-    for (const panel of ["Funnel", "Cohorts", "Channels", "People", "Invites"]) {
+    for (const panel of ["Cohorts", "People", "Invites"]) {
       expect(screen.getByText(`${panel} ok`)).toBeTruthy();
     }
   });
 
-  it("keeps the Quality panels available on their tab", async () => {
+  it("names unavailable growth stages and displays available counts for the selected range", async () => {
     getSpark.mockResolvedValue({
-      data: { generated_at: "now", truncated: false },
+      data: {
+        growth: {
+          through: "2026-11-30T14:00:00+00:00",
+          steps: [
+            { label: "Website visitors", n: null, of_prev: null },
+            { label: "Currently linked to an account", n: 2, of_prev: { k: 2, n: 5 } },
+            { label: "First conversation", n: 4, of_prev: { k: 1, n: 2 } },
+          ],
+          channels: [{ channel: "referral", installs: 4 }],
+        },
+      },
+      source_state: "partial",
+      errors: [{ domain: "posthog:growth_web", reason: "timeout" }],
+    });
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "growth", days: "30" }) }));
+    expect(screen.getByText(/Last 30 days through 2026-11-30 14:00 UTC/)).toBeTruthy();
+    expect(screen.getByRole("row", { name: /Website visitors Unavailable/ })).toBeTruthy();
+    expect(screen.getByRole("row", { name: /Currently linked to an account 2/ })).toBeTruthy();
+    expect(screen.getByText(/an install may have been linked after the cutoff/)).toBeTruthy();
+    expect(screen.getByText(/Historical sign-in conversion is unavailable/)).toBeTruthy();
+    expect(screen.getByRole("row", { name: /First conversation 4 1 \/ 2/ })).toBeTruthy();
+    expect(screen.getByRole("row", { name: /referral 4/ })).toBeTruthy();
+  });
+
+  it("renders Quality from PostHog at the selected range with the team filter honored", async () => {
+    getSpark.mockResolvedValue({
+      data: {
+        quality: {
+          days: 30,
+          by_version: [{ key: "1.2.3", success: { k: 4, n: 5 } }],
+          by_platform: [{ key: "windows", success: { k: 2, n: 3 } }],
+          by_provider: [{ key: "claude", success: { k: 3, n: 4 } }],
+          failed_reasons: [{ key: "auth", count: 2 }],
+          problem_kinds: [{ key: "permission.fullDiskAccess", count: 3 }],
+          crashes: [{ version: "1.2.3", platform: "windows", people: 2, reports: 5 }],
+          versions: [{ version: "1.2.3", platform: "windows", people: 6 }, { version: "1.2.0", platform: "mac", people: 0 }],
+        },
+      },
+      source_state: "ok",
+      errors: [],
+    });
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "quality", days: "30", team: "1" }) }));
+    expect(getSpark).toHaveBeenCalledWith("t", 30, true);
+    const quality = within(screen.getByRole("region", { name: "Quality metrics" }));
+    expect(quality.getByText(/PostHog.*Last 30 days/)).toBeTruthy();
+    expect(quality.getByRole("row", { name: "1.2.3 4 / 5 (80%)" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Windows 2 / 3 (67%)" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Claude 3 / 4 (75%)" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Brain authentication failed 2" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Full Disk Access missing 3" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "1.2.3 Windows 2 5" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "1.2.3 Windows 6" })).toBeTruthy();
+    expect(quality.queryByText("1.2.0")).toBeNull();
+  });
+
+  it("shows empty Quality data separately from an unavailable read", async () => {
+    getSpark.mockResolvedValue({
+      data: { quality: { days: 7, by_version: [], by_platform: [], by_provider: [], failed_reasons: [], problem_kinds: [], crashes: [], versions: [] } },
       source_state: "ok",
       errors: [],
     });
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "quality" }) }));
-    for (const panel of ["Reliability", "Signals", "Setup", "Sources"]) {
-      expect(screen.getByText(`${panel} ok`)).toBeTruthy();
-    }
+    expect(screen.getAllByText("Nothing in this period")).toHaveLength(7);
   });
 
-  it.each(["growth", "quality"])("warns about the install cap on %s", async (tab) => {
+  it("warns about the install cap on Growth", async () => {
     getSpark.mockResolvedValue({
       data: { generated_at: "now", truncated: true },
       source_state: "ok",
       errors: [],
     });
-    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab }) }));
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "growth" }) }));
     expect(screen.getByText(/older installs are missing/)).toBeTruthy();
   });
 
@@ -128,7 +191,7 @@ describe("spark page", () => {
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "quality" }) }));
     expect(screen.getByRole("alert").textContent).toContain("posthog:subs: timeout");
     expect(screen.getByRole("alert").textContent).not.toContain("marked below");
-    expect(screen.getByText("Setup ok")).toBeTruthy();
+    expect(screen.getByText("Quality metrics are unavailable.")).toBeTruthy();
   });
 
   it("shows the error banner and no figures when queries failed", async () => {
@@ -184,5 +247,50 @@ describe("spark page", () => {
     });
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
     expect(screen.getByText("Money metrics are unavailable.")).toBeTruthy();
+  });
+});
+
+describe("Spark People page", () => {
+  it("uses exact upload lookup for summary links and nearby lookup for timeline links", async () => {
+    getSparkPerson.mockResolvedValue({
+      account: { user_id: "user_Test", created: 0, status: "trialing", voice_s: 0 },
+      stripe: null, next_before: null, events_error: null,
+      timeline: [{ at: "2026-11-29T23:59:00Z", label: "Task started", task_id: "dlg_sample" }],
+    });
+    getSparkTraces.mockResolvedValue({ partial: false, tasks: [{
+      task_id: "dlg_sample", upload_day: "2026-11-30", started: "2026-11-29T23:59:00Z",
+      status: "done", duration_ms: 50,
+    }] });
+    const { unmount } = render(await AdminSparkPage({ searchParams: Promise.resolve({
+      tab: "people", user: "user_Test", day: "2026-11-30",
+    }) }));
+    const [summary, timeline] = ["View task details", "View trace"].map((name) =>
+      new URL(screen.getByRole("link", { name }).getAttribute("href")!, "https://example.test").searchParams
+    );
+    expect(summary.get("exact_upload")).toBe("1");
+    expect(timeline.has("exact_upload")).toBe(false);
+    unmount();
+
+    await AdminSparkPage({ searchParams: Promise.resolve(Object.fromEntries(summary)) });
+    expect(getSparkTraces).toHaveBeenLastCalledWith("t", "user_Test", "2026-11-30", "dlg_sample", false, true);
+    await AdminSparkPage({ searchParams: Promise.resolve(Object.fromEntries(timeline)) });
+    expect(getSparkTraces).toHaveBeenLastCalledWith("t", "user_Test", "2026-11-29", "dlg_sample", false, false);
+  });
+
+  it("loads the selected person and day independently of metrics", async () => {
+    getSpark.mockClear();
+    getSparkPerson.mockResolvedValue({
+      account: { user_id: "user_Test", email: "sample@example.test", created: 0, status: "trialing", trial_ends: null, voice_s: 0 },
+      stripe: null, timeline: [], next_before: null, events_error: null,
+    });
+    getSparkTraces.mockResolvedValue({ tasks: [], partial: false });
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "people", user: "user_Test", day: "2026-11-30", team: "1" }) }));
+    expect(getSpark).not.toHaveBeenCalled();
+    expect(getSparkPerson).toHaveBeenCalledWith("t", "user_Test", undefined, true);
+    expect(getSparkTraces).toHaveBeenCalledWith("t", "user_Test", "2026-11-30", undefined, true, false);
+    expect(screen.getByRole("heading", { name: "sample@example.test" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Show team" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("button", { name: "Retry this page" })).toBeInTheDocument();
+    expect(screen.getByText("No task traces read for this UTC upload day.")).toBeInTheDocument();
   });
 });

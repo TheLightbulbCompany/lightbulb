@@ -510,12 +510,17 @@ async def test_deleted_routes_are_gone(users, clock):
 async def test_account_delete_is_502_and_keeps_the_account_when_the_store_delete_fails(users, clock, monkeypatch):
     from core.observability import spark_store
     from core.services import clerk_admin
+    from core.services.ops import spark_people
     from core.voice import os_voice
 
     def boom(_):
         raise RuntimeError("s3 down")
 
+    eligibility_during_cleanup = []
+
     async def none(*_):
+        for include_team in (False, True):
+            eligibility_during_cleanup.append(await spark_people.trace_visible("user_a", include_team))
         return []
 
     async def clerk(uid):
@@ -530,6 +535,42 @@ async def test_account_delete_is_502_and_keeps_the_account_when_the_store_delete
     r = await req("DELETE", "/os/account", A)
     assert r.status_code == 502 and r.json()["detail"] == "delete_failed"
     assert "Item" in users.meta.client.get_item(TableName=users.name, Key={"user_id": "user_a"})
+    assert eligibility_during_cleanup == [False] * 4
+    for include_team in (False, True):
+        assert not await spark_people.trace_visible("user_a", include_team)
+
+
+async def test_clerk_delete_revokes_trace_access_before_failed_purge(users, clock, monkeypatch):
+    from core.observability import spark_store
+    from core.services.ops import spark_people
+    from core.voice import os_voice
+
+    visibility = []
+
+    async def active(user_id, sessions):
+        for team in (False, True):
+            visibility.append(await spark_people.trace_visible(user_id, team))
+        return []
+
+    async def delete_transcripts(user_id):
+        pass
+
+    def fail_purge(user_id):
+        raise RuntimeError("s3 down")
+
+    await account()
+    monkeypatch.setattr(settings, "ENVIRONMENT", "dev")
+    monkeypatch.setattr("routers.webhooks._verify_svix_signature", lambda *args: None)
+    monkeypatch.setattr(os_voice, "_active_sessions", active)
+    monkeypatch.setattr(os_voice, "delete_transcripts", delete_transcripts)
+    monkeypatch.setattr(spark_store, "_sweep", fail_purge)
+    with pytest.raises(RuntimeError, match="s3 down"):
+        await req("POST", "/webhooks/clerk", body={"type": "user.deleted", "data": {"id": A.user_id}})
+
+    assert visibility == [False, False]
+    assert not await spark_people.trace_visible(A.user_id, True)
+    row = users.get_item(Key={"user_id": A.user_id}, ConsistentRead=True)["Item"]
+    assert row["os_trial_started_at"] == START
 
 
 async def test_account_delete_completes_when_the_posthog_delete_fails(users, clock, monkeypatch):

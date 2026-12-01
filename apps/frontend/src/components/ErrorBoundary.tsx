@@ -2,6 +2,7 @@
 
 import { Component, ErrorInfo, ReactNode } from "react";
 
+import { isAdminBrowser } from "@/lib/adminAnalytics";
 import { captureException } from "@/lib/analytics";
 import { SUPPORT_MAILTO } from "@/lib/domain";
 
@@ -64,8 +65,12 @@ export class ErrorBoundary extends Component<Props, State> {
     // of showing "Something went wrong".
     if (isChunkLoadError(error)) return reloadForChunkError();
     console.error("Error caught by boundary:", error, errorInfo);
-    const route = window.location.pathname;
-    setTimeout(() => captureException(error, { route, source: "error_boundary" }), REPORT_DELAY_MS);
+    if (!isAdminBrowser()) {
+      const route = window.location.pathname;
+      setTimeout(() => {
+        if (!isAdminBrowser()) captureException(error, { route, source: "error_boundary" });
+      }, REPORT_DELAY_MS);
+    }
     if (!this.retried) {
       this.retried = true;
       return this.handleRetry();

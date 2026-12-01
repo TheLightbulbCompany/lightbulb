@@ -108,17 +108,19 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     "full_access_set": {"on": _bool},
     "onboarding_completed": {"skipped_sign_in": _bool, "seconds_total": _seconds},
     "first_conversation": {},
-    "first_tidy": {"outcome": _enum("done", "already_tidy", "declined", "stopped", "failed")},
     "task_started": {"task_id": _match(TASK_ID), "source": _TASK_SOURCE, "talk_kind": _TALK_KIND},
     # task_id is absent from old apps' task_completed / task_failed: the property is simply not sent.
     "task_completed": {
         "task_id": _match(TASK_ID),
         "source": _TASK_SOURCE,
+        "provider": _PROVIDER,
         "seconds_bucket": _enum("lt10", "lt30", "lt120", "lt600", "gte600"),
     },
     "task_failed": {
         "task_id": _match(TASK_ID),
-        "reason": _enum("auth", "quota", "rate", "unreachable", "signed_out", "other"),
+        "source": _TASK_SOURCE,
+        "provider": _PROVIDER,
+        "reason": _enum("auth", "quota", "rate", "unreachable", "signed_out", "brain_timeout", "other"),
     },
     "problem_raised": {"kind": _PROBLEM_KIND},
     "upgrade_clicked": {},

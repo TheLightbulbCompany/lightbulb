@@ -53,19 +53,6 @@ export function Headline({ data }: { data: SparkData }) {
   );
 }
 
-export function Funnel({ data }: { data: SparkData }) {
-  return (
-    <Card title="Funnel: installs in the last 30 days reaching each step">
-      <Table head={["Step", "Installs"]} rows={data.funnel.map((f) => [f.step, kn(f)])} />
-      <p className="mt-2 text-xs text-muted-foreground">
-        Download clicks (anonymous web traffic, not a step):{" "}
-        {data.downloads.map((d) => `${d.key} ${d.count}`).join(", ") || "none"}. Channel attribution for non-referred
-        users is not yet measurable.
-      </p>
-    </Card>
-  );
-}
-
 export function Cohorts({ data }: { data: SparkData }) {
   return (
     <Card title="Install cohorts by week and platform">
@@ -84,14 +71,6 @@ export function Cohorts({ data }: { data: SparkData }) {
   );
 }
 
-export function Channels({ data }: { data: SparkData }) {
-  return (
-    <Card title="Activated in 24h by channel (installs in the last 60 days; creator codes and referral)">
-      <Table head={["Channel", "Activated 24h"]} rows={data.channels.map((c) => [c.channel, kn(c.activated_24h)])} />
-    </Card>
-  );
-}
-
 export function People({ data }: { data: SparkData }) {
   return (
     <Card title="People (installs in the last 60 days, newest first)">
@@ -103,153 +82,7 @@ export function People({ data }: { data: SparkData }) {
   );
 }
 
-/** Reliability guardrail, shown below the growth numbers. */
-export function Reliability({ data }: { data: SparkData }) {
-  const s = data.success;
-  return (
-    <div className="space-y-6">
-      <Card title="Task success: human completed / (completed + failed)">
-        <Table
-          head={["Week", "Platform", "Success"]}
-          rows={s.weekly.map((w) => [weekLabel(w.week, w.partial), w.platform, kn(w.success)])}
-        />
-      </Card>
-      <div className="grid gap-6 md:grid-cols-2">
-        <Card title="By app version, 30d">
-          <Table head={["Version", "Success"]} rows={s.by_version.map((r) => [r.key, kn(r.success)])} />
-        </Card>
-        <Card title="By brain provider, 30d">
-          <Table head={["Provider", "Success"]} rows={s.by_provider.map((r) => [r.key, kn(r.success)])} />
-        </Card>
-        <Card title="Top task_failed reasons, 7d">
-          <Table head={["Reason", "Count"]} rows={s.failed_reasons.map((r) => [r.key, r.count])} />
-        </Card>
-        <Card title="Top problem_raised kinds, 7d">
-          <Table head={["Kind", "Count"]} rows={s.problem_kinds.map((r) => [r.key, r.count])} />
-        </Card>
-      </div>
-    </div>
-  );
-}
-
 const NO_DATA = <div className="text-xs text-muted-foreground">no data yet</div>;
-const counts = (c: { key: string; count: number }[]) => c.map((x) => `${x.key} ${x.count}`).join(", ") || "none";
-const WITHIN: Record<string, string> = { lt5m: "< 5 min", lt30m: "< 30 min", lt2h: "< 2 h", lt24h: "< 24 h", later: "later", never: "never" };
-
-export function Sources({ data }: { data: SparkData }) {
-  return (
-    <Card title="How they heard (installs in the last 60 days)">
-      {data.heard_from ? (
-        <Table
-          head={["Answer", "Installs", "Activated 24h"]}
-          rows={data.heard_from.map((h) => [h.choice, h.installs, kn(h.activated_24h)])}
-        />
-      ) : (
-        NO_DATA
-      )}
-    </Card>
-  );
-}
-
-export function Setup({ data }: { data: SparkData }) {
-  const s = data.setup;
-  return (
-    <div className="space-y-6">
-      <Card title="Time from first launch to first human task (installs 24h+ old, last 30 days)">
-        <Table head={["Within", "Installs"]} rows={data.time_to_first_task.map((b) => [WITHIN[b.bucket] ?? b.bucket, kn(b)])} />
-      </Card>
-      <Card title="Setup, last 30 days (people)">
-        {s ? (
-          <div className="space-y-4">
-            <Table
-              head={["Step", "Shown", "Completed", "Skipped"]}
-              rows={s.steps.map((r) => [r.step, r.shown, kn(r.completed), kn(r.skipped)])}
-            />
-            <Table
-              head={["Permission", "Prompted", "Denied"]}
-              rows={s.permissions.map((r) => [r.permission, r.prompted, kn(r.denied)])}
-            />
-            <p className="text-xs text-muted-foreground">
-              Brain sign-in failures: {counts(s.signin_failures)}. Tasks started and not finished after 30 minutes:{" "}
-              {s.unfinished ? kn(s.unfinished) : "no data yet"}.
-            </p>
-          </div>
-        ) : (
-          NO_DATA
-        )}
-      </Card>
-    </div>
-  );
-}
-
-export function Signals({ data }: { data: SparkData }) {
-  const { stopped, automations, features, crash, versions, updates } = data.signals;
-  return (
-    <div className="space-y-6">
-      <div className="grid gap-6 md:grid-cols-2">
-        <Card title="Signs of a bad result, last 30 days">
-          {stopped ? (
-            <div className="space-y-2 text-xs text-foreground">
-              <p>
-                {/* a stopped automation task has no counted start, so stops can exceed starts: no share then */}
-                Stopped {stopped.k} / started {stopped.n}
-                {stopped.k <= stopped.n && stopped.n > 0 ? ` (${Math.round((stopped.k / stopped.n) * 100)}%)` : ""}
-              </p>
-              <p className="text-muted-foreground">How they stopped: {counts(stopped.how)}.</p>
-            </div>
-          ) : (
-            NO_DATA
-          )}
-        </Card>
-        <Card title="Automations, last 30 days">
-          {automations ? (
-            <div className="space-y-2 text-xs text-foreground">
-              <p>
-                Runs {automations.runs}; started {kn(automations.ok)}; with a brain {kn(automations.with_brain)}
-              </p>
-              <p className="text-muted-foreground">
-                Started = the actions were started, not that the work finished. {automations.people_30d} people.
-              </p>
-            </div>
-          ) : (
-            NO_DATA
-          )}
-        </Card>
-      </div>
-      <Card title="Features, last 30 days (people)">
-        {features ? (
-          <Table
-            head={["Feature", "People, 30 days", "People, 7 days"]}
-            rows={features.map((f) => [f.feature, f.people_30d, f.people_7d ?? "—"])}
-          />
-        ) : (
-          NO_DATA
-        )}
-      </Card>
-      <Card title="Versions and crashes">
-        <div className="space-y-4">
-          {versions || updates ? (
-            <div className="grid gap-6 md:grid-cols-2">
-              {versions ? (
-                <Table head={["Version in use, 7 days", "People"]} rows={versions.map((v) => [v.version, v.people_7d])} />
-              ) : null}
-              {updates ? (
-                <Table head={["Updated to, 30 days", "Installs"]} rows={updates.map((u) => [u.to_version, u.installs_30d])} />
-              ) : null}
-            </div>
-          ) : null}
-          {crash ? (
-            <p className="text-xs text-muted-foreground">
-              People with a crash in 7 days, of people who opened the app: {kn(crash)} (about: someone who updated that week
-              counts twice). Undercounts crashes found more than 10 minutes after they happened.
-            </p>
-          ) : null}
-          {!versions && !updates && !crash ? NO_DATA : null}
-        </div>
-      </Card>
-    </div>
-  );
-}
 
 export function Invites({ data }: { data: SparkData }) {
   const i = data.invites;

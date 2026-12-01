@@ -3,13 +3,16 @@ import { auth } from "@clerk/nextjs/server";
 import { Card } from "@/components/admin/Card";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
 
-import { getSpark } from "../_lib/api";
+import { getSpark, getSparkPerson, getSparkTools, getSparkTraces } from "../_lib/api";
+import { Growth } from "./growth";
 import { Header, type SparkTab } from "./header";
 import { Money } from "./money";
 import { Overview } from "./overview";
+import { People, ToolUsage } from "./people";
+import { Quality } from "./quality";
 import { Usage } from "./usage";
 import { DoersChart } from "./charts";
-import { Channels, Cohorts, Funnel, Headline, Invites, People, Reliability, Setup, Signals, Sources } from "./sections";
+import { Cohorts, Headline, Invites, People as InstallPeople } from "./sections";
 
 export const dynamic = "force-dynamic";
 // The backend may take up to 25 seconds (the first load after a query changes); the API gateway allows 30.
@@ -31,14 +34,35 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
   const query = await searchParams;
   const requestedTab = query?.tab;
   const tab: SparkTab =
-    requestedTab === "usage" || requestedTab === "growth" || requestedTab === "money" || requestedTab === "quality"
+    requestedTab === "usage" || requestedTab === "growth" || requestedTab === "money" || requestedTab === "quality" || requestedTab === "people"
       ? requestedTab
       : "overview";
   const days = query?.days === "30" ? 30 : query?.days === "90" ? 90 : 7;
   const team = query?.team === "1";
   const { getToken } = await auth();
   const token = await getToken();
-  const env = token ? await getSpark(token, days, team) : null;
+  if (tab === "people") {
+    const user = typeof query?.user === "string" ? query.user : undefined;
+    const day = typeof query?.day === "string" ? query.day : new Date().toISOString().slice(0, 10);
+    const selected = typeof query?.task === "string" ? query.task : undefined;
+    const exactUpload = Boolean(selected) && query?.exact_upload === "1";
+    const before = typeof query?.before === "string" ? query.before : undefined;
+    const [history, traces] = await Promise.all([
+      token && user ? getSparkPerson(token, user, before, team) : null,
+      token && user ? getSparkTraces(token, user, day, selected, team, exactUpload) : null,
+    ]);
+    return (
+      <div className="space-y-6">
+        <Header tab={tab} days={days} team={team} peopleQuery={{ user, day, task: selected, before, exact_upload: exactUpload ? "1" : undefined }} />
+        <People user={user} history={history} day={day} traces={traces} selected={selected} exactUpload={exactUpload} before={before} team={team} days={days} />
+      </div>
+    );
+  }
+
+  const [env, tools] = await Promise.all([
+    token ? getSpark(token, days, team) : null,
+    token && tab === "usage" ? getSparkTools(token, team) : null,
+  ]);
   const data = env?.data;
   const off = data?.unavailable ?? [];
 
@@ -56,11 +80,7 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
         />
       ) : null}
 
-      {data && (tab === "growth" || tab === "quality") ? (
-        <p className="text-sm text-muted-foreground">These panels use their own reporting periods. The date range above applies to rolling Overview, Usage and Money metrics.</p>
-      ) : null}
-
-      {data?.truncated && (tab === "growth" || tab === "quality") ? (
+      {data?.truncated && tab === "growth" ? (
         <p className="text-sm text-destructive">The install list reached 5,000 entries. Some older installs are missing from these metrics.</p>
       ) : null}
 
@@ -72,25 +92,18 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
 
       {data && tab === "growth" ? (
         <>
+          <Growth data={data.growth} days={days} />
           <Section title="Headline" keys={["wad", "brain_unavailable_installs_24h"]} off={off}>
             <Headline data={data} />
           </Section>
-          <div className="grid gap-6 xl:grid-cols-2">
-            <Section title="Weekly Active Doers" keys={["wad"]} off={off}>
-              <DoersChart data={data} />
-            </Section>
-            <Section title="Funnel" keys={["funnel", "downloads"]} off={off}>
-              <Funnel data={data} />
-            </Section>
-          </div>
+          <Section title="Weekly Active Doers" keys={["wad"]} off={off}>
+            <DoersChart data={data} />
+          </Section>
           <Section title="Install cohorts" keys={["cohorts"]} off={off}>
             <Cohorts data={data} />
           </Section>
-          <Section title="Channels" keys={["channels"]} off={off}>
-            <Channels data={data} />
-          </Section>
           <Section title="People" keys={["people"]} off={off}>
-            <People data={data} />
+            <InstallPeople data={data} />
           </Section>
           <Section title="Invites" keys={["invites"]} off={off}>
             <Invites data={data} />
@@ -116,27 +129,16 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
       ) : null}
 
       {data && tab === "quality" ? (
-        <>
-          <Section title="Reliability" keys={["success"]} off={off}>
-            <Reliability data={data} />
-          </Section>
-          <Section title="Signals" keys={["signals"]} off={off}>
-            <Signals data={data} />
-          </Section>
-          <Section title="Setup" keys={["setup", "time_to_first_task"]} off={off}>
-            <Setup data={data} />
-          </Section>
-          <Section title="Sources" keys={["heard_from"]} off={off}>
-            <Sources data={data} />
-          </Section>
-        </>
+        <Quality data={off.includes("quality") ? null : data.quality ?? null} days={days} />
       ) : null}
+
+      {tab === "usage" ? <ToolUsage data={tools} /> : null}
 
       {data && tab === "usage" ? (
         <Usage
           activity={off.includes("usage") ? null : data.usage ?? null}
           features={off.includes("signals") ? undefined : data.signals.features}
-          providers={env.errors.some(({ domain }) => domain === "posthog:success_provider") ? undefined : data.success.by_provider}
+          quality={off.includes("quality") ? undefined : data.quality}
         />
       ) : null}
     </div>

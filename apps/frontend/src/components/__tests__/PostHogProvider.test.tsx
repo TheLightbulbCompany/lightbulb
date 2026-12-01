@@ -7,8 +7,12 @@ const mockInit = vi.fn();
 const mockCapture = vi.fn();
 const mockCaptureException = vi.fn();
 const mockIdentify = vi.fn();
+const mockOptedOut = vi.fn(() => false);
 const mockReset = vi.fn();
+const mockOptOut = vi.fn();
+const mockOptIn = vi.fn();
 const mockRegister = vi.fn();
+const mockSetConfig = vi.fn();
 const mockStopRecording = vi.fn();
 const mockStartRecording = vi.fn();
 const mockRouterState = vi.hoisted(() => ({
@@ -32,8 +36,12 @@ vi.mock("posthog-js", () => {
     capture: mockCapture,
     captureException: mockCaptureException,
     identify: mockIdentify,
+    has_opted_out_capturing: mockOptedOut,
     reset: mockReset,
+    opt_out_capturing: mockOptOut,
+    opt_in_capturing: mockOptIn,
     register: mockRegister,
+    set_config: mockSetConfig,
     stopSessionRecording: mockStopRecording,
     startSessionRecording: mockStartRecording,
   };
@@ -47,7 +55,7 @@ vi.mock("posthog-js/react", () => ({
 }));
 
 vi.mock("@clerk/nextjs", () => ({
-  useAuth: () => ({ isSignedIn: mockClerkState.isSignedIn, userId: mockClerkState.userId }),
+  useAuth: () => ({ isLoaded: true, isSignedIn: mockClerkState.isSignedIn, userId: mockClerkState.userId }),
   useUser: () => ({ user: mockClerkState.user }),
 }));
 
@@ -68,6 +76,12 @@ vi.mock("next/navigation", () => ({
 }));
 
 describe("PostHogProvider", () => {
+  function navigate(path: string) {
+    window.history.replaceState({}, "", path);
+    const { pathname, search } = new URL(path, "https://thelightbulb.company");
+    vi.stubGlobal("location", { ...window.location, host: "thelightbulb.company", hostname: "thelightbulb.company", pathname, search });
+  }
+
   beforeEach(() => window.sessionStorage.clear());
   const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 
@@ -86,13 +100,14 @@ describe("PostHogProvider", () => {
     mockCapture.mockClear();
     mockCaptureException.mockClear();
     mockIdentify.mockClear();
+    mockOptedOut.mockReset().mockReturnValue(false);
     mockReset.mockClear();
     mockRegister.mockClear();
+    mockSetConfig.mockClear();
     mockStopRecording.mockClear();
     mockStartRecording.mockClear();
     document.body.classList.remove("ph-no-capture");
-    window.history.replaceState({}, "", "/");
-    vi.stubGlobal("location", { ...window.location, hostname: "thelightbulb.company" });
+    navigate("/");
     mockRouterState.pathname = "/";
     mockRouterState.search = "";
     mockClerkState.isSignedIn = false;
@@ -115,11 +130,11 @@ describe("PostHogProvider", () => {
     expect(mockInit).not.toHaveBeenCalled();
   });
 
-  it.each(["dev.thelightbulb.company", "admin.dev.thelightbulb.company", "preview.vercel.app", "localhost"])(
+  it.each(["admin.thelightbulb.company", "dev.thelightbulb.company", "admin.dev.thelightbulb.company", "preview.vercel.app", "localhost"])(
     "renders children without initializing or identifying on %s even when a key is present",
     async (hostname) => {
       process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
-      vi.stubGlobal("location", { ...window.location, hostname });
+      vi.stubGlobal("location", { ...window.location, host: hostname, hostname });
       mockClerkState.isSignedIn = true;
       mockClerkState.userId = "user_test_123";
 
@@ -133,6 +148,33 @@ describe("PostHogProvider", () => {
       expect(mockCaptureException).not.toHaveBeenCalled();
     },
   );
+
+  it("skips initialization on a direct admin path", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/admin/spark");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    render(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockInit).not.toHaveBeenCalled();
+  });
+
+  it("drops events during navigation and disables replay on admin paths", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+    const { before_send: send } = mockInit.mock.calls[0][1];
+    navigate("/admin/spark");
+    expect(send({ event: "$pageview", properties: {} })).toBeNull();
+    expect(send({ event: "$snapshot", properties: {} })).toBeNull();
+    mockRouterState.pathname = "/admin/spark";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockSetConfig).toHaveBeenCalledWith({ disable_session_recording: true });
+
+    navigate("/os");
+    mockRouterState.pathname = "/os";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockSetConfig).toHaveBeenLastCalledWith({ disable_session_recording: false });
+    expect(send({ event: "$pageview", properties: {} })).not.toBeNull();
+  });
 
   it("initializes PostHog with session_recording + same-origin api_host when key is set", async () => {
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
@@ -227,6 +269,7 @@ describe("PostHogProvider", () => {
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
     mockClerkState.isSignedIn = true;
     mockClerkState.userId = "user_123";
+    navigate("/sign-in");
     mockClerkState.user = {
       primaryEmailAddress: { emailAddress: "user@example.com" },
       firstName: "A",
@@ -238,6 +281,109 @@ describe("PostHogProvider", () => {
 
     expect(mockIdentify).toHaveBeenCalledTimes(1);
     expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: "user@example.com" });
+  });
+
+  it("sets original Spark landing attribution once on identify", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=launch&utm_campaign=first");
+    const referrer = vi.spyOn(document, "referrer", "get").mockReturnValue("https://example.com/private?q=ticket");
+    try {
+      const { PostHogProvider } = await import("../PostHogProvider");
+      const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+      navigate("/sign-in?utm_source=later");
+      mockClerkState.isSignedIn = true;
+      mockClerkState.userId = "user_123";
+      rerender(<PostHogProvider><div /></PostHogProvider>);
+
+      expect(mockIdentify).toHaveBeenCalledWith(
+        "user_123", { email: undefined },
+        { spark_first_touch: expect.any(String) },
+      );
+      expect(JSON.parse(mockIdentify.mock.calls[0][2].spark_first_touch)).toEqual({
+        at: expect.any(String), version: 1, utm_source: "launch", utm_campaign: "first", referrer: "https://example.com",
+      });
+    } finally {
+      referrer.mockRestore();
+    }
+  });
+
+  it("does not carry a landing from when PostHog capture was opted out", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    mockOptedOut.mockReturnValue(true);
+    navigate("/os?utm_source=private");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+    mockOptedOut.mockReturnValue(false);
+    navigate("/sign-in");
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("forgets a pending landing when consent is withdrawn on a different route", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=private");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { client } = await import("@/lib/analytics");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+    navigate("/sign-in");
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    mockOptOut.mockImplementationOnce(() => mockOptedOut.mockReturnValue(true));
+    client.opt_out_capturing();
+    expect(mockOptOut).toHaveBeenCalled();
+    mockOptIn.mockImplementationOnce(() => mockOptedOut.mockReturnValue(false));
+    client.opt_in_capturing();
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("forgets a pending landing when another tab withdraws consent", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=private");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+    window.dispatchEvent(new StorageEvent("storage", { key: "__ph_opt_in_out_phc_test_key_123", newValue: "0" }));
+    navigate("/sign-in");
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("ignores a new campaign on an already signed-in landing", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=later");
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    const { PostHogProvider } = await import("../PostHogProvider");
+    render(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("sends an atomic first-touch record even for a direct landing", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    const { PostHogProvider } = await import("../PostHogProvider");
+    navigate("/os");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+    navigate("/os?utm_source=later");
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(JSON.parse(mockIdentify.mock.calls[0][2].spark_first_touch)).toEqual({
+      at: expect.any(String), version: 1,
+    });
   });
 
   it("sends no $pageview and no landing event of its own", async () => {

@@ -4,6 +4,8 @@ through the PostHog bridge. PostHog is always a fake client; DynamoDB is moto.""
 import asyncio
 import json
 import uuid
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import boto3
 import pytest
@@ -35,9 +37,8 @@ VALID = {
     "onboarding_completed": {"skipped_sign_in": False, "seconds_total": 120},
     "first_conversation": {},
     "task_started": {"task_id": TASK_ID, "source": "voice", "talk_kind": "none"},
-    "task_completed": {"task_id": TASK_ID, "source": "typed", "seconds_bucket": "lt30"},
-    "first_tidy": {"outcome": "already_tidy"},
-    "task_failed": {"task_id": TASK_ID, "reason": "unreachable"},
+    "task_completed": {"task_id": TASK_ID, "source": "typed", "seconds_bucket": "lt30", "provider": "claude"},
+    "task_failed": {"task_id": TASK_ID, "reason": "unreachable", "source": "automation", "provider": "chatgpt"},
     "analytics_optout_set": {"on": False},
     "onboarding_step": {"step": "say_hi", "action": "skipped"},
     "brain_signin_failed": {"provider": "claude", "reason": "no_plan"},
@@ -171,7 +172,6 @@ ENGINE_TABLE = {
     "brain_signin_failed": ["provider", "reason"],
     "brain_signin_started": ["needed_download", "provider"],
     "first_conversation": [],
-    "first_tidy": ["outcome"],
     "full_access_set": ["on"],
     "heard_from_answered": ["choice"],
     "manage_subscription_clicked": [],
@@ -184,8 +184,8 @@ ENGINE_TABLE = {
     "referral_link_copied": [],
     "signin_completed": ["is_new_account", "method"],
     "signin_started": ["method"],
-    "task_completed": ["seconds_bucket", "source", "task_id"],
-    "task_failed": ["reason", "task_id"],
+    "task_completed": ["provider", "seconds_bucket", "source", "task_id"],
+    "task_failed": ["provider", "reason", "source", "task_id"],
     "task_started": ["source", "talk_kind", "task_id"],
     "update_installed": ["from_version", "to_version"],
     "upgrade_clicked": [],
@@ -252,7 +252,7 @@ def test_task_id_rejects_everything_else(v):
 
 @pytest.mark.parametrize("event", ["task_completed", "task_failed"])
 async def test_an_old_app_without_task_id_still_sends(event, ph, ddb):
-    props = {k: v for k, v in VALID[event].items() if k != "task_id"}
+    props = {"reason": "unreachable"} if event == "task_failed" else {"source": "typed", "seconds_bucket": "lt30"}
     assert (await send(event, props)).status_code == 204
     assert ph.named(event)[0]["properties"].keys() >= props.keys()
     assert "task_id" not in ph.named(event)[0]["properties"]
@@ -292,6 +292,43 @@ async def _settle():
     await asyncio.gather(
         *(t for t in os_voice._BACKGROUND if t.get_loop() is asyncio.get_running_loop())
     )  # another test's loop may have left one behind
+
+
+@pytest.mark.parametrize("platform", ["mac", "windows"])
+@pytest.mark.parametrize("on", [False, True])
+async def test_consent_event_cannot_mutate_clerk_tombstone(on, platform, ph, ddb, monkeypatch):
+    purge = AsyncMock()
+    monkeypatch.setattr(os_voice, "_purge_transcripts", purge)
+    tombstone = {"user_id": A.user_id, "os_deleted_at": 123, "clerk_deleted": True}
+    ddb.put_item(Item=tombstone)
+
+    assert (await send("analytics_optout_set", {"on": on}, A, platform=platform)).status_code == 204
+    await _settle()
+    assert ddb.get_item(Key={"user_id": A.user_id}, ConsistentRead=True)["Item"] == tombstone
+    assert ph.aliases == ph.captures == []
+    purge.assert_not_awaited()
+
+
+@pytest.mark.parametrize("event", ["app_opened", "analytics_optout_set"])
+@pytest.mark.parametrize("link_first", [False, True])
+async def test_event_loses_race_to_tombstone_while_linking(event, link_first, ph, ddb, monkeypatch):
+    ddb.put_item(Item={"user_id": A.user_id})
+    tombstone = {"user_id": A.user_id, "os_deleted_at": 123, "clerk_deleted": True}
+    link = os_router._link_install
+
+    async def link_during_delete(user_id, install_id):
+        if link_first:
+            linked = await link(user_id, install_id)
+            ddb.put_item(Item=tombstone)
+            return linked
+        ddb.put_item(Item=tombstone)
+        return await link(user_id, install_id)
+
+    monkeypatch.setattr(os_router, "_link_install", link_during_delete)
+    assert (await send(event, {"on": False}, A)).status_code == 204
+    await _settle()
+    assert ddb.get_item(Key={"user_id": A.user_id}, ConsistentRead=True)["Item"] == tombstone
+    assert ph.aliases == ph.captures == []
 
 
 async def test_signed_in_optout_stops_transcripts(ph, ddb, stopped):
@@ -414,7 +451,15 @@ async def test_a_bad_platform_is_omitted(ph, ddb):
 async def test_unknown_event_is_204_and_sends_nothing(ph, ddb):
     assert (await send("screen_read", {"text": "hi"})).status_code == 204
     assert (await send(42)).status_code == 204
+    assert (await send("first_tidy", {"outcome": "already_tidy"})).status_code == 204
     assert ph.captures == []
+
+
+async def test_task_failed_preserves_the_brain_timeout_reason(ph, ddb):
+    await send("task_failed", {"task_id": TASK_ID, "reason": "brain_timeout"})
+    (event,) = ph.named("task_failed")
+    assert event["properties"]["reason"] == "brain_timeout"
+    assert event["properties"]["task_id"] == TASK_ID
 
 
 async def test_unknown_keys_and_bad_values_are_dropped_and_the_event_still_goes(ph, ddb):
@@ -422,7 +467,7 @@ async def test_unknown_keys_and_bad_values_are_dropped_and_the_event_still_goes(
     await send("signin_completed", props)
     await send("signin_started", {"method": "carrier pigeon"})
     await send("onboarding_completed", {"seconds_total": 86401, "skipped_sign_in": 1})
-    await send("task_failed", {"reason": "brain_timeout"})
+    await send("task_failed", {"reason": "the brain ran out of time"})
     got = [
         {
             k: v
@@ -837,8 +882,10 @@ async def test_a_failing_mark_never_fails_the_event(ph, ddb, monkeypatch):
 # --- webhook redelivery -----------------------------------------------------------------------------------
 
 
-async def test_redelivered_user_created_after_user_deleted_does_not_restore_the_row(ph, ddb, monkeypatch):
+async def test_clerk_tombstone_blocks_stale_sessions_and_late_creation(ph, ddb, monkeypatch):
+    from core.observability import spark_store
     from core.services import posthog_admin
+    from core.services.ops import spark_people
     from routers import webhooks
 
     boto3.client("dynamodb", region_name="us-east-1").create_table(
@@ -866,6 +913,175 @@ async def test_redelivered_user_created_after_user_deleted_does_not_restore_the_
     await post("msg_c", created)
     assert "Item" in ddb.get_item(Key={"user_id": "user_a"})
     await post("msg_d", {"type": "user.deleted", "data": {"id": "user_a"}})
-    assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
-    assert (await post("msg_c", created)) == {"status": "duplicate"}  # the same delivery again
-    assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
+    # The session was authenticated before the Clerk deletion.
+    assert (await req("GET", "/os/account", A)).status_code == 403
+    assert not await spark_store.allowed(A.user_id)
+    for team in (False, True):
+        assert not await spark_people.trace_visible(A.user_id, team)
+    assert (await post("msg_c", created)) == {"status": "duplicate"}
+    await post("msg_c_late", created)
+    tombstone = ddb.get_item(Key={"user_id": "user_a"}, ConsistentRead=True)["Item"]
+    assert set(tombstone) == {"user_id", "os_deleted_at", "clerk_deleted"}
+    assert tombstone["clerk_deleted"] is True
+
+
+@pytest.fixture(autouse=True)
+def crash_signing_key(monkeypatch):
+    monkeypatch.setenv("PAPERCLIP_SERVICE_TOKEN_KEY", "test-crash-signing-key")
+
+
+async def get_crash_epoch(who=A):
+    res = await req("GET", "/os/crash/consent", who)
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-store"
+    return res.text
+
+
+async def send_crash(who=None, **extra):
+    payload = {
+        "installId": INSTALL,
+        "crashId": str(uuid.uuid4()),
+        "crashedAt": int(datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc).timestamp() * 1000),
+        "platform": "windows",
+        "appVersion": "2.1.1",
+        "crashVersion": "2.1.0",
+        "scope": "account_consent_v3",
+        "attempt": 1,
+        "dump": SENTENCE,
+    } | extra
+    return await req("POST", "/os/crash", who, payload)
+
+
+async def test_durable_windows_crash_acknowledges_capture_and_deduplicates_replay(ph, ddb, monkeypatch):
+    accepted = []
+    outcome = "retry"
+    report = {"crashId": str(uuid.uuid4())}
+
+    async def capture(**kwargs):
+        accepted.append(kwargs)
+        return outcome
+
+    monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
+    ddb.put_item(Item={"user_id": "user_a"})
+    report["consentEpoch"] = await get_crash_epoch()
+    assert (await send_crash(A, **report)).status_code == 503
+    outcome = "accepted"
+    assert (await send_crash(A, **report)).status_code == 202
+    assert accepted[0] == accepted[1]
+    assert accepted[0]["distinct_id"] == "user_a"
+    assert accepted[0]["day"].isoformat() == "2026-11-30"
+    assert accepted[0]["properties"]["app_version"] == "2.1.0"
+    assert "dump" not in accepted[0]["properties"]
+    assert (await send_crash(scope="signed_out_consent_v2", crashVersion=None)).status_code == 202
+    assert accepted[2]["distinct_id"] not in (INSTALL, "user_a")
+    assert "app_version" not in accepted[2]["properties"]
+    outcome = "drop"
+    assert (await send_crash(A, **report)).status_code == 422
+    assert ph.named("problem_raised") == []
+
+
+async def test_durable_crash_discards_prior_withdrawal_and_retries_auth_or_privacy_outages(ph, ddb, monkeypatch):
+    from core.observability import spark_store
+
+    async def failed_read(_):
+        return None
+
+    async def unexpected_capture(**kwargs):
+        pytest.fail("report crossed its auth or consent boundary")
+
+    monkeypatch.setattr(product_analytics, "capture_durable_crash", unexpected_capture)
+    # A former withdrawal followed by re-enabling leaves a newer choice even though off is gone.
+    ddb.put_item(Item={"user_id": "user_a", "os_analytics_withdrawn_at": 1_800_000_000_000_000_000})
+    assert (await send_crash(A)).status_code == 410
+    assert (await send_crash(A, scope="account")).status_code == 410
+    assert (await send_crash(scope="signed_out")).status_code == 410
+    assert (await send_crash()).status_code == 503
+    assert (await send_crash(A, scope="signed_out_consent_v2")).status_code == 503
+    assert (await send_crash(A, scope="account_consent_v2")).status_code == 410
+    assert (await req("GET", "/os/crash/consent")).status_code == 401
+    ddb.delete_item(Key={"user_id": "user_a"})
+    assert (await send_crash(A, consentEpoch="a" * 64)).status_code == 410
+    monkeypatch.setattr(spark_store, "_row", failed_read)
+    assert (await send_crash(A, consentEpoch="a" * 64)).status_code == 503
+    assert (await req("GET", "/os/crash/consent", A)).status_code == 503
+    assert not ph.captures
+
+
+async def test_legacy_crash_events_keep_204_and_unscoped_pending_formats_are_discarded(ph, ddb):
+    assert (await send("problem_raised", {"kind": "crash"}, platform="windows")).status_code == 204
+    assert (
+        await send("problem_raised", {"kind": "crash"}, platform="windows", crashId=str(uuid.uuid4()))
+    ).status_code == 204
+    assert len(ph.named("problem_raised")) == 1
+
+
+@pytest.mark.parametrize("old_task", [True, False])
+async def test_durable_crash_discards_during_withdrawal_and_after_delayed_enable(ddb, monkeypatch, old_task):
+    from core.voice import os_voice
+
+    async def capture(**kwargs):
+        return "accepted"
+
+    monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
+    actual_crash = int(datetime(2026, 11, 30, 23, 50, tzinfo=timezone.utc).timestamp() * 1000)
+    ddb.put_item(Item={"user_id": "user_a"})
+    ddb.put_item(Item={"user_id": "user_b"})
+    stale_epoch = await get_crash_epoch()
+    assert (await send_crash(B, consentEpoch=stale_epoch)).status_code == 410
+    await os_voice._set_opt_out("user_a", (actual_crash - 60_000) * 1_000_000)
+    assert (await req("GET", "/os/crash/consent", A)).status_code == 410
+    # Windows was five minutes fast. Its dump appears to follow an enable one minute after the crash.
+    report = {"crashedAt": actual_crash + 300_000, "consentEpoch": stale_epoch}
+    assert (await send_crash(A, **report)).status_code == 410
+    enabled_at = (actual_crash + 60_000) * 1_000_000
+    if old_task:
+        ddb.update_item(
+            Key={"user_id": "user_a"},
+            UpdateExpression="SET os_analytics_at = :at REMOVE os_analytics_off, os_analytics_withdrawn_at",
+            ExpressionAttributeValues={":at": enabled_at},
+        )
+    else:
+        await os_voice.clear_opt_out("user_a", enabled_at)
+    assert (await send_crash(A, **report)).status_code == 410
+    assert (await send_crash(A)).status_code == 410
+    assert (await send_crash(A, consentEpoch=await get_crash_epoch())).status_code == 202
+
+
+async def test_consent_enable_preserves_existing_withdrawal_time(ddb, monkeypatch):
+    from core.voice import os_voice
+
+    async def capture(**kwargs):
+        pytest.fail("the report predates the withdrawal")
+
+    monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
+    ddb.put_item(
+        Item={
+            "user_id": "user_a",
+            "os_analytics_off": True,
+            "os_analytics_at": 1_800_000_000_000_000_000,
+            "os_analytics_withdrawn_at": 1_700_000_000_000_000_000,
+        }
+    )
+    await os_voice.clear_opt_out("user_a", 1_800_000_001_000_000_000)
+    assert ddb.get_item(Key={"user_id": "user_a"})["Item"]["os_analytics_withdrawn_at"] == 1_800_000_000_000_000_000
+    assert (await send_crash(A)).status_code == 410
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_windows_consent_ack_requires_a_successful_write(ph, ddb, monkeypatch, on):
+    from botocore.exceptions import ClientError
+
+    async def throttled(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "UpdateItem")
+
+    ddb.put_item(Item={"user_id": "user_a"})
+    with monkeypatch.context() as m:
+        m.setattr(os_voice, "run_in_thread", throttled)
+        res = await send("analytics_optout_set", {"on": on}, A, platform="windows")
+        assert res.status_code == 503
+        assert "spark-consent-ack" not in res.headers
+    res = await send("analytics_optout_set", {"on": on}, A, platform="windows")
+    assert res.status_code == 204
+    assert res.headers["spark-consent-ack"] == "1"
+    assert bool(ddb.get_item(Key={"user_id": "user_a"})["Item"].get("os_analytics_off")) is not on
+    await _settle()

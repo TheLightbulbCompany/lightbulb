@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hmac
 import json
 import logging
 import re
@@ -26,6 +27,7 @@ from botocore.config import Config
 from core.config import settings
 from core.dynamodb import get_table, run_in_thread
 from core.observability.metrics import put_metric
+from core.services.service_token import _signing_key
 
 logger = logging.getLogger(__name__)
 
@@ -363,7 +365,7 @@ async def _row(user_id: str) -> dict | None:
             await run_in_thread(
                 get_table("users").get_item,
                 Key={"user_id": user_id},
-                ProjectionExpression="user_id, os_analytics_off, os_deleted_at",
+                ProjectionExpression="user_id, os_analytics_off, os_analytics_at, os_analytics_withdrawn_at, os_deleted_at, clerk_deleted, created_at",
                 ConsistentRead=True,
             )
         ).get("Item") or {}
@@ -379,11 +381,45 @@ async def allowed(user_id: str) -> bool:
     return bool(item) and not item.get("os_analytics_off") and not item.get("os_deleted_at")
 
 
+async def event_allowed(user_id: str, *, consent_change: bool) -> bool:
+    """Consent events can pass while analytics is off. Deleted accounts cannot send either kind."""
+    item = await _row(user_id)
+    return (
+        item is not None
+        and "os_deleted_at" not in item
+        and "clerk_deleted" not in item
+        and (consent_change or not item.get("os_analytics_off"))
+    )
+
+
 async def opted_out(user_id: str) -> bool:
     """Has this person turned usage data off or deleted their account. No row yet is not opted out (a person
     signing in has no row until their account is read); an error reads True."""
+    return await analytics_optout_status(user_id) is not False
+
+
+async def analytics_optout_status(user_id: str) -> bool | None:
+    """The explicit account choice or deletion. None means the read failed."""
     item = await _row(user_id)
-    return item is None or bool(item.get("os_analytics_off") or item.get("os_deleted_at"))
+    return None if item is None else bool(item.get("os_analytics_off") or item.get("os_deleted_at"))
+
+
+async def crash_consent_epoch(user_id: str) -> str | None:
+    """Return the signed current consent version, an empty string for no consent, or None on an outage."""
+    item = await _row(user_id)
+    if item is None:
+        return None
+    if not item or item.get("os_deleted_at") or item.get("os_analytics_off"):
+        return ""
+    choice = int(item.get("os_analytics_at", 0))
+    withdrawal = int(item.get("os_analytics_withdrawn_at", 0))
+    if withdrawal and choice <= withdrawal:
+        return ""
+    message = json.dumps(["spark-crash-consent-v1", user_id, str(item.get("created_at", "")), choice, withdrawal])
+    try:
+        return hmac.digest(_signing_key().encode(), message.encode(), "sha256").hex()
+    except RuntimeError:
+        return None
 
 
 # --- write and delete ---------------------------------------------------------------------------------------

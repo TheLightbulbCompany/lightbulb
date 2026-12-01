@@ -246,7 +246,7 @@ describe("ServiceStack — the Spark backend", () => {
     template.hasResourceProperties("AWS::ECS::TaskDefinition", { Cpu: cpu, Memory: memory });
   });
 
-  test("SparkStoreAccess: S3 put and delete on data/*, list limited to data/, nothing for Firehose, Athena or Glue", () => {
+  test("SparkStoreAccess: writes and deletes data, reads traces, lists only data", () => {
     const doc = Object.values(SERVICE_TEMPLATE_DEV.findResources("AWS::IAM::ManagedPolicy")).find(
       (r: any) => r.Properties.ManagedPolicyName === "lightbulb-dev-backend-spark-store",
     ) as any;
@@ -257,6 +257,10 @@ describe("ServiceStack — the Spark backend", () => {
       expect.objectContaining({
         Action: ["s3:PutObject", "s3:DeleteObject"],
         Resource: "arn:aws:s3:::lightbulb-dev-spark-store/data/*",
+      }),
+      expect.objectContaining({
+        Action: "s3:GetObject",
+        Resource: "arn:aws:s3:::lightbulb-dev-spark-store/data/traces/*",
       }),
       expect.objectContaining({
         Action: "s3:ListBucket",

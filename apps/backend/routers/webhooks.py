@@ -254,7 +254,7 @@ async def handle_clerk_webhook(request: Request):
         if not user_id:
             raise HTTPException(status_code=400, detail="Clerk user deletion target unavailable")
 
-        # Stripe first (raises before any Spark data is removed): a failure fails the event, so the
+        # Revoke trace access, then cancel Stripe and purge Spark data. A failure fails the event, so the
         # redelivery retries. Every step is idempotent and a no-op for a person who never used Spark.
         from core.repositories import user_repo
         from core.services import posthog_admin, relay

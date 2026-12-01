@@ -141,7 +141,27 @@ export interface MoneyData {
   }[];
 }
 
+export type SparkQuality = {
+  days: number;
+  by_version: { key: string; success: Kn }[];
+  by_platform: { key: string; success: Kn }[];
+  by_provider: { key: string; success: Kn }[];
+  failed_reasons: { key: string; count: number }[];
+  problem_kinds: { key: string; count: number }[];
+  crashes: { version: string; platform: string; people: number; reports: number }[];
+  versions: { version: string; platform: string; people: number }[];
+};
+
+export type GrowthData = {
+  through: string;
+  steps: { label: string; n: number | null; of_prev: Kn | null }[];
+  channels: { channel: string; installs: number }[] | null;
+  time_to_first_task?: ({ bucket: string } & Kn)[] | null;
+};
+
 export interface SparkData {
+  growth?: GrowthData;
+  quality?: SparkQuality;
   overview?: Overview | null;
   usage?: Usage | null;
   activity_through?: string;
@@ -159,31 +179,11 @@ export interface SparkData {
     /** null = too early. */
     w4: Kn | null;
   }[];
-  success: {
-    weekly: { week: string; partial: boolean; platform: string; success: Kn }[];
-    by_version: { key: string; success: Kn }[];
-    by_provider: { key: string; success: Kn }[];
-    failed_reasons: { key: string; count: number }[];
-    problem_kinds: { key: string; count: number }[];
-  };
   brain_unavailable_installs_24h: number;
-  funnel: { step: string; k: number; n: number }[];
   /** installs query hit its row cap; older installs are missing. */
   truncated: boolean;
-  downloads: { key: string; count: number }[];
-  channels: { channel: string; activated_24h: Kn }[];
   people: SparkPerson[];
   money?: MoneyData;
-  time_to_first_task: { bucket: string; k: number; n: number }[];
-  /** null = nobody has answered "how did you hear" yet. */
-  heard_from: { choice: string; installs: number; activated_24h: Kn }[] | null;
-  /** null = no onboarding_step seen yet. */
-  setup: {
-    steps: { step: string; shown: number; completed: Kn; skipped: Kn }[];
-    signin_failures: SparkCount[];
-    permissions: { permission: string; prompted: number; denied: Kn }[];
-    unfinished: Kn | null;
-  } | null;
   /** Last 30 days. Each part is null until its events were seen. */
   signals: {
     /** k = task_stopped, n = human task_started; how = the split by pressed / said / other. */
@@ -215,4 +215,68 @@ export type SparkCount = { key: string; count: number };
 
 export async function getSpark(token: string, days: SparkDays, team: boolean): Promise<OpsEnvelope<SparkData | null> | null> {
   return adminFetch<OpsEnvelope<SparkData | null>>(token, `/ops/spark?days=${days}&team=${team ? 1 : 0}`);
+}
+
+export type Account = {
+  user_id: string;
+  email: string;
+  created: number;
+  status: string;
+  trial_ends: number | null;
+  voice_s: number;
+  paying: boolean;
+};
+
+export type PersonHistory = {
+  account: Account;
+  stripe: { status: string; since: string; payments: { at: number; amount_usd: number }[] } | null;
+  timeline: { at: string; kind: string; label: string; detail: string; task_id?: string | null }[];
+  next_before: string | null;
+  events_error: string | null;
+};
+
+export type TopTools = { tools: { name: string; count: number }[]; partial: boolean };
+
+export type TraceSpan = {
+  name: string;
+  kind: string;
+  start_ms: number;
+  duration_ms: number;
+  tool: string | null;
+  error: string | null;
+};
+
+type TraceSummary = {
+  task_id: string;
+  started: string;
+  duration_ms: number;
+  status: string;
+  upload_day: string;
+};
+
+type TaskTrace = TraceSummary & {
+  request: string | null;
+  answer: string | null;
+  spans: TraceSpan[];
+  detail_partial: boolean;
+};
+
+export type Trace = TraceSummary | TaskTrace | { task_id: string; upload_day: string; error: "unreadable" | "missing" };
+export type Traces = { tasks: Trace[]; partial: boolean };
+
+export function getSparkPerson(token: string, userId: string, before: string | undefined, team: boolean) {
+  const query = new URLSearchParams({ team: team ? "1" : "0" });
+  if (before) query.set("before", before);
+  return adminFetch<PersonHistory>(token, `/ops/spark/people/${encodeURIComponent(userId)}?${query}`);
+}
+
+export function getSparkTraces(token: string, userId: string, day: string, task: string | undefined, team: boolean, exactUpload: boolean) {
+  const query = new URLSearchParams({ team: team ? "1" : "0" });
+  if (task) query.set("task", task);
+  if (exactUpload) query.set("exact_upload", "1");
+  return adminFetch<Traces>(token, `/ops/spark/traces/${encodeURIComponent(userId)}/${encodeURIComponent(day)}?${query}`);
+}
+
+export function getSparkTools(token: string, team: boolean) {
+  return adminFetch<TopTools>(token, `/ops/spark/tools?team=${team ? 1 : 0}`);
 }

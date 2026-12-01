@@ -6,7 +6,10 @@ import AdminSparkPage from "../page";
 
 const getSpark = vi.hoisted(() => vi.fn());
 vi.mock("@clerk/nextjs/server", () => ({ auth: async () => ({ getToken: async () => "t" }) }));
-vi.mock("../../_lib/api", () => ({ getSpark }));
+vi.mock("../../_lib/api", () => ({
+  getSpark,
+  getSparkTools: async () => ({ tools: [{ name: "open_app", count: 3 }], partial: false }),
+}));
 
 const usage: Usage = {
   days: 7,
@@ -23,16 +26,18 @@ const providers = [{ key: "Example", success: { k: 3, n: 4 } }];
 
 async function renderUsage(activity: Usage | null, unavailable: string[] = [], failingQueries: string[] = []) {
   getSpark.mockResolvedValue({
-    data: { usage: activity, signals: { features }, success: { by_provider: providers }, unavailable },
+    data: { usage: activity, signals: { features }, quality: { days: 30, by_provider: providers }, success: { by_provider: [{ key: "Latest choice", success: { k: 9, n: 9 } }] }, unavailable },
     source_state: failingQueries.length ? "partial" : "ok",
     errors: failingQueries.map((query) => ({ domain: `posthog:${query}`, reason: "timeout" })),
   });
-  render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "usage" }) }));
+  render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "usage", days: "30" }) }));
 }
 
 it("shows conversation activity in the selected range and labels the fixed reporting windows", async () => {
   await renderUsage(usage);
 
+  expect(screen.getByRole("heading", { name: "What people use Spark for" })).toBeTruthy();
+  expect(screen.getByText("open_app")).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Weekly conversations" })).toBeTruthy();
   expect(within(screen.getByRole("list", { name: "Weekly conversations" })).getByText("2026-11-23")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Usage" }).getAttribute("aria-current")).toBe("page");
@@ -58,8 +63,8 @@ it("shows conversation activity in the selected range and labels the fixed repor
   expect(screen.getByRole("columnheader", { name: "People, last 30 days" })).toBeTruthy();
   expect(screen.getByRole("cell", { name: "Full access" })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Brains" })).toBeTruthy();
-  expect(screen.getByText(/Tasks in the last 30 days/)).toBeTruthy();
-  expect(screen.getByText(/brain choice in the last 180 days/)).toBeTruthy();
+  expect(screen.getByText(/Last 30 days.*provider recorded on each task outcome/)).toBeTruthy();
+  expect(screen.queryByText("Latest choice")).toBeNull();
   expect(screen.getByRole("cell", { name: "3 / 4 (75%)" })).toBeTruthy();
 });
 
@@ -86,19 +91,13 @@ it("keeps the fixed-window panels when the selected range is empty", async () =>
 it.each([
   ["conversations", "usage", "Couldn't load conversation activity.", "Full access", "Example"],
   ["signals", "signals", "Couldn't load features.", "Weekly conversations", "Example"],
-  ["success_provider", "success", "Couldn't load brains.", "Weekly conversations", "Full access"],
+  ["quality", "quality", "Couldn't load brains.", "Weekly conversations", "Full access"],
 ])("keeps other Usage sections when %s fails", async (query, section, message, first, second) => {
   await renderUsage(section === "usage" ? null : usage, [section], [query]);
 
   expect(screen.getByText(message)).toBeTruthy();
   expect(screen.getByText(first)).toBeTruthy();
   expect(screen.getByText(second)).toBeTruthy();
-});
-
-it("keeps Brains when another reliability query fails", async () => {
-  await renderUsage(usage, ["success"], ["success_weekly"]);
-
-  expect(screen.getByRole("cell", { name: "Example" })).toBeTruthy();
 });
 
 it("explains that comebacks count people returning after a gap", async () => {

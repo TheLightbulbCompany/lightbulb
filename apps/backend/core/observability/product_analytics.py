@@ -24,9 +24,11 @@ path, so every failure is swallowed (logged) rather than raised.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
-from typing import Any
+import uuid
+from datetime import date, datetime, time, timezone
+from typing import Any, Literal
 
+import httpx
 
 from core.config import settings
 
@@ -104,6 +106,59 @@ def capture_product_event(
         props["$set_once"] = {**props.get("$set_once", {}), **set_once}
     if client is not None:
         _send(client, distinct_id, event, props, event_uuid, timestamp)
+
+
+async def capture_durable_crash(
+    *, distinct_id: str, properties: dict, event_uuid: str, day: date, attempt: int
+) -> Literal["accepted", "drop", "retry"]:
+    """Return the outcome for this UUID, independently of the normal SDK outbox."""
+    if not settings.POSTHOG_PROJECT_WRITE_KEY:
+        return "retry"
+    from posthog.request import determine_server_host
+
+    host = determine_server_host(settings.POSTHOG_HOST or "https://us.posthog.com")
+    now = datetime.now(timezone.utc).isoformat()
+    payload = {
+        "created_at": now,
+        "batch": [
+            {
+                "distinct_id": distinct_id,
+                "event": "problem_raised",
+                "uuid": event_uuid,
+                "timestamp": datetime.combine(day, time.min, timezone.utc).isoformat(timespec="milliseconds"),
+                "options": {"disable_skew_correction": True},
+                "properties": properties | {"environment": settings.ENVIRONMENT or "local"},
+            }
+        ],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            res = await client.post(
+                f"{host.rstrip('/')}/i/v1/analytics/events",
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {settings.POSTHOG_PROJECT_WRITE_KEY}",
+                    "User-Agent": "spark-backend/1.0",
+                    "PostHog-Sdk-Info": "spark-backend/1.0",
+                    "PostHog-Request-Id": str(uuid.uuid5(uuid.UUID(event_uuid), "capture-request")),
+                    "PostHog-Attempt": str(attempt),
+                    "PostHog-Request-Timestamp": now,
+                },
+            )
+            if res.status_code != 200:
+                return "retry"
+            # Capture v1 documents affirmative results per UUID. A batch-level 200 cannot close the report.
+            # https://posthog.com/docs/api/capture-v1#per-event-results
+            data = res.json()
+            results = data.get("results") if isinstance(data, dict) else None
+            result = results.get(event_uuid) if isinstance(results, dict) else None
+            outcome = result.get("result") if isinstance(result, dict) else None
+            if outcome in ("ok", "warning"):
+                return "accepted"
+            return "drop" if outcome == "drop" else "retry"
+    except (httpx.HTTPError, ValueError):
+        logger.warning("PostHog crash capture unavailable")
+        return "retry"
 
 
 def alias_product_person(*, person_id: str, anonymous_id: str) -> None:

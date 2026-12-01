@@ -8,11 +8,13 @@ web sign-up stores `os_referred_by` before the account exists), `os_invite_bonus
 day went on their own trial; it and `os_referral_days` together stop at `MAX_FREE_DAYS` less the trial), and for voice `os_voice_active` (their open session ids) and
 `os_voice_seconds` (their voice total). After they delete it, `os_deleted_at` is all that remains. Voice sessions themselves are `core.voice.os_voice`."""
 
+import hmac
 import json
 import logging
 import re
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -112,6 +114,20 @@ class VoiceSessionStatus(BaseModel):
 _DEFAULTS = {":trial": "os_trial_ends_at", ":now": "os_created_at", ":created": "created_at", ":e": "email"}
 
 
+async def _update_account(user_id: str, **kwargs) -> dict:
+    try:
+        return await run_in_thread(
+            _table().update_item,
+            Key={"user_id": user_id},
+            ConditionExpression="attribute_not_exists(clerk_deleted)",
+            **kwargs,
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        raise HTTPException(status_code=403, detail="account_deleted") from None
+
+
 async def _account(auth: AuthContext, now: int) -> dict:
     """The person's users row, creating their Spark account (a trial that starts at their first conversation) in the same
     single write every read makes: `if_not_exists` makes concurrent first reads agree, and a later read never
@@ -121,9 +137,8 @@ async def _account(auth: AuthContext, now: int) -> dict:
     if auth.email:
         values[":e"] = auth.email
     sets = [f"{_DEFAULTS[k]} = if_not_exists({_DEFAULTS[k]}, {k})" for k in values]
-    written = await run_in_thread(
-        _table().update_item,
-        Key={"user_id": auth.user_id},
+    written = await _update_account(
+        auth.user_id,
         UpdateExpression="SET " + ", ".join(sets),
         ExpressionAttributeValues=values,
         ReturnValues="ALL_OLD",
@@ -133,9 +148,8 @@ async def _account(auth: AuthContext, now: int) -> dict:
     if "os_created_at" not in old:
         if "os_deleted_at" in old:  # a deleted Spark account comes back with its trial already over
             row["os_trial_ends_at"] = now
-            await run_in_thread(
-                _table().update_item,
-                Key={"user_id": auth.user_id},
+            await _update_account(
+                auth.user_id,
                 UpdateExpression="SET os_trial_ends_at = :now",
                 ExpressionAttributeValues={":now": now},
             )
@@ -640,7 +654,8 @@ async def _link_install(user_id: str, install_id: str) -> bool:
             _table().update_item,
             Key={"user_id": user_id},
             UpdateExpression="ADD os_install_ids :iid",
-            ConditionExpression="attribute_exists(user_id) AND (attribute_not_exists(os_install_ids) OR "
+            ConditionExpression="attribute_exists(user_id) AND attribute_not_exists(os_deleted_at)"
+            " AND attribute_not_exists(clerk_deleted) AND (attribute_not_exists(os_install_ids) OR "
             "(NOT contains(os_install_ids, :one) AND size(os_install_ids) < :cap))",
             ExpressionAttributeValues={":iid": {install_id}, ":one": install_id, ":cap": INSTALL_IDS_MAX},
             ReturnValuesOnConditionCheckFailure="ALL_OLD",
@@ -650,7 +665,12 @@ async def _link_install(user_id: str, install_id: str) -> bool:
             logger.warning("os install link not written: %s", e.response["Error"]["Code"])
             return False
         old = e.response.get("Item")  # low-level shape; absent when the person has no row yet
-        return bool(old) and install_id not in old.get("os_install_ids", {}).get("SS", [])
+        return (
+            bool(old)
+            and "os_deleted_at" not in old
+            and "clerk_deleted" not in old
+            and install_id not in old.get("os_install_ids", {}).get("SS", [])
+        )
     except BotoCoreError:
         return False
     return True
@@ -685,28 +705,41 @@ def _unreleased(body: dict) -> bool:
 
 @router.post("/event", status_code=204, operation_id="os_event")
 async def post_event(request: Request, auth: AuthContext | None = Depends(get_optional_human_session)) -> Response:
-    """One product event from the app, for PostHog. Anyone may call it: with a valid session bearer the event
-    is the person's, otherwise the install's. Only allow-listed events and properties are sent
-    (`spark_events.APP_EVENTS`). A well-formed body is always 204, sent, dropped or rate-limited alike."""
-    opt_at = time.time_ns()  # when the request arrived: orders it against other usage-data choices
+    """Accept legacy best-effort product events with their existing 204 response."""
+    opt_at = time.time_ns()
     body, install_id = await _capped_body(request, EVENT_MAX_BYTES, "invalid_event")
     distinct_id = auth.user_id if auth else install_id
-    if auth and body.get("event") == "analytics_optout_set":  # privacy: never lost to the rate limit
+    if body.get("event") == "problem_raised" and body.get("crashId") is not None:
+        return Response(status_code=204)  # The initial durable format has no account or consent scope.
+    ack = Response(status_code=204)
+    consent_change = body.get("event") == "analytics_optout_set"
+    if auth and not consent_change and not await spark_store.event_allowed(auth.user_id, consent_change=False):
+        return ack
+    if auth and consent_change:  # privacy: never lost to the rate limit
         on = spark_events.allowed_properties("analytics_optout_set", body.get("properties")).get("on")
-        if on is False:
-            os_voice.spawn(os_voice.stop_transcripts(auth.user_id, opt_at))
-        elif on is True:
-            os_voice.spawn(os_voice.clear_opt_out(auth.user_id, opt_at))
-    if auth and body.get("event") != "analytics_optout_set" and await spark_store.opted_out(auth.user_id):
-        return Response(status_code=204)  # an opted-out or deleted account sends nothing
+        if on is not None:
+            write = os_voice.clear_opt_out if on else os_voice.stop_transcripts
+            if body.get("platform") == "windows":
+                try:
+                    await write(auth.user_id, opt_at, require_write=True)
+                except (ClientError, BotoCoreError):
+                    return Response(status_code=503)
+                ack.headers["spark-consent-ack"] = "1"
+            else:
+                os_voice.spawn(write(auth.user_id, opt_at))
     if _unreleased(body):  # after the opt-out above; a 204 like any dropped event, so the app's gates behave the same
         put_metric("spark_events.dropped_no_release_version")
-        return Response(status_code=204)
+        return ack
     if (not auth and not _PER_IP.allow(_extract_caller_ip(request))) or not _PER_ID.allow(distinct_id):
-        return Response(status_code=204)
+        return ack
     try:
-        if auth and await _link_install(auth.user_id, install_id):
-            product_analytics.alias_product_person(person_id=auth.user_id, anonymous_id=install_id)
+        if auth:
+            linked = await _link_install(auth.user_id, install_id)
+            # Deletion can win during the install write, including when the install was already linked.
+            if not await spark_store.event_allowed(auth.user_id, consent_change=consent_change):
+                return ack
+            if linked:
+                product_analytics.alias_product_person(person_id=auth.user_id, anonymous_id=install_id)
         event = body.get("event")
         if isinstance(event, str) and event in spark_events.APP_EVENTS:
             props = spark_events.allowed_properties(event, body.get("properties"))
@@ -729,7 +762,74 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
                 os_voice.spawn(os_voice.mark_task(auth.user_id, props["task_id"]))  # a valid id: allowed_properties
     except Exception:  # noqa: BLE001  analytics never fails the app
         logger.warning("os event not captured", exc_info=True)
-    return Response(status_code=204)
+    return ack
+
+
+@router.get("/crash/consent", operation_id="os_crash_consent")
+async def get_crash_consent(auth: AuthContext = Depends(get_human_session)) -> Response:
+    """Issue a proof for the current account consent version."""
+    epoch = await spark_store.crash_consent_epoch(auth.user_id)
+    headers = {"cache-control": "no-store"}
+    if epoch is None:
+        return Response(status_code=503, headers=headers)
+    if not epoch:
+        return Response(status_code=410, headers=headers)
+    return Response(content=epoch, media_type="text/plain", headers=headers)
+
+
+@router.post("/crash", status_code=202, operation_id="os_crash")
+async def post_crash(request: Request, auth: AuthContext | None = Depends(get_optional_human_session)) -> Response:
+    """202 acknowledges capture, 422 closes a permanent capture drop, and 410 closes a privacy discard."""
+    body, install_id = await _capped_body(request, EVENT_MAX_BYTES, "invalid_crash")
+    crash_id = _install_id(body.get("crashId"))
+    crashed_at = body.get("crashedAt")
+    scope = body.get("scope")
+    attempt = body.get("attempt")
+    common = spark_events.common_properties(body)
+    if (
+        crash_id is None
+        or type(crashed_at) is not int
+        or not 0 < crashed_at <= time.time_ns() // 1_000_000
+        or type(attempt) is not int
+        or not 1 <= attempt <= 1_000_000
+        or scope not in ("account", "signed_out", "account_consent_v2", "account_consent_v3", "signed_out_consent_v2")
+        or common.get("platform") != "windows"
+        or "app_version" not in common
+    ):
+        return Response(status_code=400)
+    # Earlier account reports lack a server consent epoch. Old tasks reject v3
+    # before capture, so updated clients can retry during rollout.
+    if scope in ("account", "signed_out", "account_consent_v2"):
+        return Response(status_code=410)
+    if (scope == "account_consent_v3" and auth is None) or (
+        scope == "signed_out_consent_v2" and (auth is not None or "authorization" in request.headers)
+    ):
+        return Response(status_code=503)
+    distinct_id = auth.user_id if auth else str(uuid.uuid5(spark_events.NS, f"windows_crash_guest:{install_id}"))
+    if (not auth and not _PER_IP.allow(_extract_caller_ip(request))) or not _PER_ID.allow(distinct_id):
+        return Response(status_code=429)
+    if auth:
+        proof = body.get("consentEpoch")
+        if not isinstance(proof, str) or not re.fullmatch(r"[0-9a-f]{64}", proof):
+            return Response(status_code=410)
+        epoch = await spark_store.crash_consent_epoch(auth.user_id)
+        if epoch is None:
+            return Response(status_code=503)
+        if not epoch or not hmac.compare_digest(proof, epoch):
+            return Response(status_code=410)
+    # The reporting build gates ingestion. Only a known crashed build reaches PostHog.
+    common.pop("app_version")
+    common |= spark_events.common_properties({"appVersion": body.get("crashVersion")})
+    props = common | {"kind": "crash", "install_id": install_id, "product": spark_events.PRODUCT}
+    event_uuid = str(uuid.uuid5(spark_events.NS, f"windows_crash:{install_id}:{crash_id}"))
+    outcome = await product_analytics.capture_durable_crash(
+        distinct_id=distinct_id,
+        properties=props,
+        event_uuid=event_uuid,
+        day=datetime.fromtimestamp(crashed_at / 1000, timezone.utc).date(),
+        attempt=attempt,
+    )
+    return Response(status_code={"accepted": 202, "drop": 422, "retry": 503}[outcome])
 
 
 CHANNEL = re.compile(r"[a-z0-9-]{2,32}")

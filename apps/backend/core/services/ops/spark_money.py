@@ -21,6 +21,8 @@ class StripeFacts(NamedTuple):
     subscriptions: list[dict]
     invoices: list[dict]
     refunds: list[dict]
+    first_payments: tuple[dict, ...] | None = None
+    as_of: datetime | None = None
 
 
 def _day(epoch: int) -> str:
@@ -298,10 +300,20 @@ def _net_line_amount(line):
     return line["amount"] - sum(discount["amount"] for discount in line.get("discount_amounts") or ()) + exclusive_tax
 
 
+def _spark_paid_amount(amount, lines, spark_lines):
+    if len(spark_lines) == len(lines):
+        return amount
+    if amount != sum(_net_line_amount(line) for line in lines):
+        raise ValueError("cannot allocate a mixed invoice")
+    return sum(_net_line_amount(line) for line in spark_lines)
+
+
 async def _read_stripe(now, key, spark_price):
     options = {"api_key": key, "limit": 100}
-    facts = StripeFacts([], [], [])
+    facts = StripeFacts([], [], [], as_of=now)
     invoice_owners = {}
+    first_payments: dict[str, int] = {}
+    first_payments_valid = True
     # Include an extra day on the lower edge so a cache entry spanning midnight still covers the full lookback.
     first = int(datetime.combine(source_start(now) - timedelta(days=1), datetime.min.time(), UTC).timestamp())
     subscriptions = await stripe.Subscription.list_async(status="all", **options)
@@ -343,14 +355,34 @@ async def _read_stripe(now, key, spark_price):
             all_spark = len(spark_lines) == len(lines)
             invoice_owners[invoice["id"]] = (uid, all_spark)
             paid_at = invoice["status_transitions"]["paid_at"]
-            if paid_at < first:
+            in_money_window = paid_at >= first
+            if not in_money_window and not first_payments_valid:
                 continue
-            amount = invoice["amount_paid"]
-            if not all_spark:
-                if amount != sum(_net_line_amount(line) for line in lines):
-                    raise ValueError("cannot allocate a mixed invoice")
-                amount = sum(_net_line_amount(line) for line in spark_lines)
-            facts.invoices.append({"user_id": uid, "paid_at": paid_at, "amount_usd": _usd(amount, invoice["currency"])})
+            try:
+                total_paid = invoice["amount_paid"]
+                if not in_money_window and total_paid <= 0:
+                    continue
+                amount = _spark_paid_amount(total_paid, lines, spark_lines)
+                if first_payments_valid and total_paid > 0 and amount > 0:
+                    first_payments[uid] = min(paid_at, first_payments.get(uid, paid_at))
+            except (KeyError, TypeError, ValueError):
+                if in_money_window:
+                    raise
+                # Money only needs the owner and line mix of old invoices to reconcile refunds.
+                first_payments_valid = False
+                continue
+            if in_money_window:
+                facts.invoices.append(
+                    {"user_id": uid, "paid_at": paid_at, "amount_usd": _usd(amount, invoice["currency"])}
+                )
+
+    facts = facts._replace(
+        first_payments=(
+            tuple({"user_id": uid, "paid_at": paid_at} for uid, paid_at in first_payments.items())
+            if first_payments_valid
+            else None
+        )
+    )
 
     if not invoice_owners:
         return facts

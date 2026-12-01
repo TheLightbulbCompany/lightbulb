@@ -19,7 +19,13 @@ REAL_ACCOUNT_ROWS = sm.spark_accounts.account_rows
 
 
 def _ok(results):
-    return {"columns": [], "results": results, "stubbed": False, "error": None}
+    return {
+        "columns": [],
+        "results": results,
+        "stubbed": False,
+        "error": None,
+        "as_of": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -48,9 +54,7 @@ def install(
     w4=0,
     sub=0,
     last="",
-    first=None,
     perm_step=0,
-    heard="",
 ):
     """One `installs` row (column order documented in build_queries)."""
     return [
@@ -70,17 +74,12 @@ def install(
         w4,
         sub,
         last,
-        first.isoformat() if first else "1970-01-01T00:00:00+00:00",
         perm_step,
-        heard,
     ]
 
 
 def _rows(**over):
-    names = (
-        "doers_weekly doers_7d installs success_weekly success_version success_provider problems downloads"
-        " voice_monthly subs setup_steps tasks_unfinished signals trials invites"
-    )
+    names = "doers_weekly doers_7d installs problems voice_monthly subs signals invites"
     return {**{k: [] for k in names.split()}, **over}
 
 
@@ -165,25 +164,75 @@ def test_historical_test_account_rows_excluded_without_passing_raw_user_ids_to_p
 async def test_compute_team_uses_separate_endpoints_and_cache(monkeypatch):
     monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
 
-    async def fake(stem, sql, **_):
-        if stem == "spark_prod_downloads_team":
-            return _ok([["hero", 7]])
-        return _ok([])
-
-    with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)) as endpoint:
+    with patch("core.services.posthog_admin.endpoint", AsyncMock(return_value=_ok([]))) as endpoint:
         team, _, _ = await sm.compute(include_team=True)
-        assert team["downloads"] == [{"key": "hero", "count": 7}]
+        assert "downloads" not in team
         assert {c.args[0] for c in endpoint.await_args_list} == {f"spark_prod_{n}_team" for n in sm.build_queries()}
 
         endpoint.reset_mock()
         default, _, _ = await sm.compute()
-        assert default["downloads"] == []
+        assert "downloads" not in default
         assert {c.args[0] for c in endpoint.await_args_list} == {f"spark_prod_{n}" for n in sm.build_queries()}
 
         endpoint.reset_mock()
         assert (await sm.compute(include_team=True))[0] == team
         assert (await sm.compute())[0] == default
         endpoint.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stripe_lag", [False, True])
+async def test_growth_keeps_authoritative_stages_when_other_sources_are_capped_or_out_of_window(
+    monkeypatch, stripe_lag
+):
+    iid = "ba81e000-370c-412c-8442-aaaabbbbcccc"
+    launch = NOW - timedelta(days=3)
+    trial = NOW - timedelta(days=2)
+    paid = NOW - timedelta(days=1)
+    monkeypatch.setattr(
+        sm.spark_accounts,
+        "account_rows",
+        AsyncMock(
+            return_value=[{"user_id": "user_a", "os_install_ids": {iid}, "os_trial_started_at": int(trial.timestamp())}]
+        ),
+    )
+    money = sm.spark_money
+    monkeypatch.setattr(
+        money,
+        "stripe_facts",
+        AsyncMock(
+            return_value=money.StripeFacts(
+                [],
+                [],
+                [],
+                ({"user_id": "user_a", "paid_at": int(paid.timestamp())},),
+                as_of=NOW - timedelta(minutes=1) if stripe_lag else NOW,
+            )
+        ),
+    )
+    monkeypatch.setitem(sm.spark_growth.ROW_CAP, "growth_voice", 1)
+
+    async def fake(stem, sql, **kwargs):
+        if stem.endswith("_growth_installs"):
+            return {**_ok([[iid, launch.isoformat(), None, None, None, "anonymous"]]), "as_of": NOW.isoformat()}
+        if stem.endswith("_growth_web"):
+            return {**_ok([]), "as_of": (NOW + timedelta(days=2)).isoformat()}
+        if stem.endswith("_growth_voice"):
+            return {**_ok([["user_a", paid.isoformat()]]), "as_of": NOW.isoformat()}
+        if stem.endswith("_growth_channels"):
+            return {**_ok([]), "as_of": "invalid"}
+        return _ok([])
+
+    with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)):
+        data, state, errors = await sm._refresh_payload(False, 90, NOW, sm.time.monotonic() + sm.BUDGET_S)
+
+    assert state == "partial"
+    assert [step["n"] for step in data["growth"]["steps"]] == [None, None, 1, 1, 0, None, 1, None if stripe_lag else 1]
+    assert data["growth"]["through"] == NOW.isoformat()
+    assert {"domain": "posthog:growth_channels", "reason": "computation timestamp unavailable"} in errors
+    if stripe_lag:
+        assert {"domain": "stripe:growth_paid", "reason": "window coverage unavailable"} in errors
+    assert {"domain": "posthog:growth_voice", "reason": "growth row limit reached"} in errors
+    assert {"domain": "posthog:growth_web", "reason": "window coverage unavailable"} in errors
 
 
 def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account():
@@ -196,16 +245,16 @@ def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account(
     assert "if(" + f + ", 1, 0) as has_account" in qs["installs"]  # "signed in" = the person owns an account
     assert "countIf(e.event = 'signin_completed'" not in qs["installs"]
     for name, q in qs.items():
-        if name not in ("installs", "downloads", "conversations", "voice_cost"):
+        if name not in ("installs", "conversations", "voice_cost", *sm.spark_growth.ROW_CAP):
             assert f in q, name  # usage: signed-in people only
     assert "startsWith(distinct_id, 'user_')" in qs["voice_cost"]
-    assert f not in qs["downloads"] and sm._release_install() not in qs["downloads"]
+    assert "downloads" not in qs
 
 
 def test_queries_define_human_task_and_bound_scans():
     qs = sm.build_queries()
-    assert len(qs) <= 17  # legacy queries plus conversations and voice cost
-    for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version"):
+    assert len(qs) <= 20  # legacy queries plus conversations, voice cost, Quality and Growth
+    for name in ("doers_weekly", "doers_7d", "quality"):
         assert "!= 'automation'" in qs[name], name
     assert ">= 2" in qs["doers_weekly"] and "uniq(toDate(toTimeZone(timestamp, 'UTC')))" in qs["doers_weekly"]
     assert "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)" in qs["doers_weekly"]
@@ -216,7 +265,7 @@ def test_queries_define_human_task_and_bound_scans():
         else:
             assert "timestamp >= now() - interval" in q, name
         assert "health" not in q
-    assert "seen_events" not in qs
+    assert not ({"seen_events", "success_weekly", "success_version"} & qs.keys())
 
 
 def test_automation_makes_no_doer_but_derive_counts_what_sql_returns():
@@ -238,7 +287,6 @@ def test_returning_user_with_old_task_and_task_after_launch_is_activated():
     launch = NOW - timedelta(days=3)
     d = sm.derive(_rows(installs=[install(launch, tasks=2, act24=1)]), NOW)
     assert d["cohorts"][0]["activated_24h"] == {"k": 1, "n": 1}
-    assert d["channels"] == [{"channel": "unknown", "activated_24h": {"k": 1, "n": 1}}]
 
 
 def test_unsettled_install_is_not_in_the_activation_denominator():
@@ -268,39 +316,20 @@ def test_d7_only_counts_installs_a_week_old():
     assert sum(c["activated_d7"]["k"] for c in d["cohorts"]) == 1
 
 
-def test_funnel_people_and_furthest_step():
+def test_install_people_and_furthest_step():
     launch = NOW - timedelta(days=9)
     row = install(
         launch, signin=1, brain=1, perm=1, onb=1, tasks=4, act24=1, d7=3, channel="referral", last="2026-11-20"
     )
     d = sm.derive(_rows(installs=[row, install(NOW - timedelta(days=1))]), NOW)
-    assert [f["k"] for f in d["funnel"]] == [2, 1, 1, 1, 1, 1, 1, 0]
-    assert [f["n"] for f in d["funnel"]] == [2, 2, 2, 2, 2, 2, 1, 2]  # d7 step: only installs 7d+ old
-    assert d["funnel"][6]["step"] == "activated d7 (installs 7d+ old)" and d["truncated"] is False
     p = d["people"][0]
     assert p["furthest"] == "activated d7" and p["last_task"] == "2026-11-20" and p["channel"] == "referral"
     assert d["people"][1]["furthest"] == "first launch" and d["people"][1]["last_task"] is None
 
 
-def test_success_problems_and_brain_unavailable():
-    d = sm.derive(
-        _rows(
-            success_weekly=[["2026-11-23", "mac", 9, 1]],
-            success_provider=[["claude", 4, 4]],
-            problems=[
-                ["task_failed", "auth", 5, 0],
-                ["problem_raised", "brain.unavailable", 3, 2],
-                ["problem_raised", "crash", 1, 1],
-            ],
-            downloads=[["hero", 7]],
-        ),
-        NOW,
-    )
-    assert d["success"]["weekly"][0]["success"] == {"k": 9, "n": 10}
-    assert d["success"]["by_provider"] == [{"key": "claude", "success": {"k": 4, "n": 8}}]
-    assert d["success"]["failed_reasons"] == [{"key": "auth", "count": 5}]
-    assert [k["key"] for k in d["success"]["problem_kinds"]] == ["brain.unavailable", "crash"]
-    assert d["brain_unavailable_installs_24h"] == 2 and d["downloads"] == [{"key": "hero", "count": 7}]
+def test_brain_unavailable_headline_counts_distinct_install_reports():
+    data = sm.derive(_rows(problems=[[2]]), NOW)
+    assert data["brain_unavailable_installs_24h"] == 2
 
 
 @pytest.mark.asyncio
@@ -326,7 +355,7 @@ async def test_failed_query_degrades_only_its_sections_and_is_cached_briefly():
     async def fake(stem, q, **_):
         return (
             {"columns": [], "results": [], "stubbed": False, "error": "timeout"}
-            if "spark_download_clicked" in q
+            if stem.endswith("_invites")
             else _ok([])
         )
 
@@ -335,8 +364,8 @@ async def test_failed_query_degrades_only_its_sections_and_is_cached_briefly():
         data, state, errors = await sm.compute()
         calls = mock.await_count
         await sm.compute()
-    assert state == "partial" and errors == [{"domain": "posthog:downloads", "reason": "timeout"}]
-    assert data["unavailable"] == ["downloads"] and data["wad"]["last7"] == 0  # other sections still there
+    assert state == "partial" and errors == [{"domain": "posthog:invites", "reason": "timeout"}]
+    assert data["unavailable"] == ["invites"] and data["wad"]["last7"] == 0  # other sections still there
     assert mock.await_count == calls  # failure served from the 60s cache
     assert sm._cache[(False, 7)][0] - __import__("time").monotonic() <= sm.FAIL_TTL_S
 
@@ -436,7 +465,7 @@ def test_truncated_flag_at_row_cap_and_installs_query_shape():
     assert "having launch >= now() - interval 84 day" in q and "from persons" in q and "person.properties" not in q
 
 
-# ---- money, setup, sources, funnel fix -------------------------------------------------------------
+# ---- money and query definitions -------------------------------------------------------------
 
 
 def test_new_query_definitions():
@@ -448,13 +477,7 @@ def test_new_query_definitions():
     for e in ("account_created", "subscription_started", "subscription_updated", "subscription_cancelled"):
         assert f"'{e}'" in qs["subs"]
     assert "order by timestamp" in qs["subs"] and "interval 12 month" in qs["subs"]
-    assert "interval 30 day" in qs["setup_steps"] and "uniq(person_id)" in qs["setup_steps"]
-    assert "minIf(e.timestamp," in qs["installs"] and "!= 'automation'" in qs["installs"]
-    assert "'onboarding_step'" in qs["installs"] and "spark_heard_from" in qs["installs"]
-    q = qs["tasks_unfinished"]
-    assert "task_id" in q and "interval 30 minute" in q and "interval 30 day" in q and "fin = 0" in q
-    assert "event in ('task_completed', 'task_failed', 'task_stopped')" in q  # a stop is a finish
-    assert q.count("'task_stopped'") == 2  # the finish count and the outer event list
+    assert "'onboarding_step'" in qs["installs"] and "!= 'automation'" in qs["installs"]
     for q in qs.values():  # every query is team-filtered
         assert "person_id not in" in q or "1 = 1" in q
 
@@ -545,40 +568,6 @@ def test_voice_months_percentiles_cost_and_top_margin():
     assert money["voice"]["top"][1]["status"] == "none" and money["voice"]["top"][1]["margin_usd"] == -0.5
 
 
-def test_time_to_first_task_buckets_only_settled_installs_in_30d():
-    def at(minutes_after, **kw):
-        launch = NOW - timedelta(days=5)
-        return install(launch, tasks=1, first=launch + timedelta(minutes=minutes_after), **kw)
-
-    rows = [
-        at(4),
-        at(29),
-        at(119),
-        at(1439),
-        at(1441),
-        install(NOW - timedelta(days=5)),
-        install(NOW - timedelta(hours=2)),
-        install(NOW - timedelta(days=40)),
-    ]
-    t = sm.derive(_rows(installs=rows), NOW)["time_to_first_task"]
-    assert {b["bucket"]: b["k"] for b in t} == {"lt5m": 1, "lt30m": 1, "lt2h": 1, "lt24h": 1, "later": 1, "never": 1}
-    assert all(b["n"] == 6 for b in t)
-
-
-def test_heard_from_table_and_no_data_when_nobody_answered():
-    old = NOW - timedelta(days=3)
-    rows = [
-        install(old, act24=1, heard="youtube"),
-        install(old, heard="youtube"),
-        install(old),
-        install(NOW - timedelta(hours=1), heard="reddit"),
-    ]
-    h = sm.derive(_rows(installs=rows), NOW)["heard_from"]
-    assert h[0] == {"choice": "youtube", "installs": 2, "activated_24h": {"k": 1, "n": 2}}
-    assert {"choice": "reddit", "installs": 1, "activated_24h": {"k": 0, "n": 0}} in h
-    assert sm.derive(_rows(installs=[install(old)]), NOW)["heard_from"] is None
-
-
 def test_windows_install_reaches_permission_step_via_brain_or_step_event():
     old = NOW - timedelta(days=3)
     rows = [
@@ -587,46 +576,18 @@ def test_windows_install_reaches_permission_step_via_brain_or_step_event():
         install(old, platform="mac", brain=1),
         install(old, platform="mac", perm_step=1),
     ]
-    f = sm.derive(_rows(installs=rows), NOW)["funnel"]
-    assert [x["k"] for x in f][:4] == [
-        4,
-        2,
-        2,
-        2,
-    ]  # launch, signin, brain (win+mac), permission (win via brain, mac via step)
-    assert f[3]["step"] == "permission"
-
-
-def test_setup_section():
-    steps = [
-        ["onboarding_step", "brain", "shown", 10],
-        ["onboarding_step", "brain", "completed", 6],
-        ["onboarding_step", "brain", "skipped", 1],
-        ["brain_signin_failed", "timeout", "", 3],
-        ["permission_prompted", "microphone", "", 8],
-        ["permission_denied", "microphone", "", 2],
-    ]
-    s = sm.derive(_rows(setup_steps=steps, tasks_unfinished=[[3, 12]]), NOW)["setup"]
-    assert s["steps"][1] == {"step": "brain", "shown": 10, "completed": {"k": 6, "n": 10}, "skipped": {"k": 1, "n": 10}}
-    assert s["steps"][0]["shown"] == 0
-    assert s["signin_failures"] == [{"key": "timeout", "count": 3}]
-    assert s["permissions"] == [{"permission": "microphone", "prompted": 8, "denied": {"k": 2, "n": 8}}]
-    assert s["unfinished"] == {"k": 3, "n": 12}
-
-
-def test_setup_no_data_when_onboarding_never_seen():
-    assert sm.derive(_rows(), NOW)["setup"] is None
-    assert sm.derive(_rows(setup_steps=[["onboarding_step", "brain", "shown", 1]]), NOW)["setup"]["unfinished"] is None
+    people = sm.derive(_rows(installs=rows), NOW)["people"]
+    assert [row["furthest"] for row in people] == ["permission", "signin", "brain", "permission"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing", ["voice_monthly", "subs", "setup_steps", "tasks_unfinished", "signals"])
+@pytest.mark.parametrize("failing", ["voice_monthly", "subs", "signals"])
 async def test_a_failed_new_query_marks_its_section_unavailable(failing):
     names = list(sm.build_queries())
 
     async def fake(stem, q, **_):
         bad = sm.build_queries()[failing]
-        return {"columns": [], "results": [], "stubbed": False, "error": "boom" if q == bad else None}
+        return {**_ok([]), "error": "boom" if q == bad else None}
 
     with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)):
         data, state, errors = await sm.compute()
@@ -652,7 +613,7 @@ def test_signals_query_reads_the_new_events_and_never_feeds_the_doer_or_success_
     assert "interval 30 day" in q
     assert "!= 'automation'" in q  # started n counts human tasks only
     assert "properties.how" in q and "properties.feature" in q
-    for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version", "success_provider"):
+    for name in ("doers_weekly", "doers_7d", "quality"):
         for e in ("task_stopped", "automation_fired", "feature_used"):
             assert e not in qs[name], (name, e)
 
@@ -793,70 +754,12 @@ def test_signals_query_unions_exact_totals_with_the_team_filter_and_30_days_in_b
         assert "toString(properties.product) = 'spark'" in half
 
 
-# ---- trials and invites -------------------------------------------------------------------------------------
+# ---- invites -------------------------------------------------------------------------------------
 
 
-def trial(
-    person,
-    started,
-    *,
-    email="",
-    days=7,
-    created="1970-01-01T00:00:00+00:00",
-    secs=0,
-    status="",
-    by="",
-    clicks=0,
-    subs=0,
-):
-    return [person, email, started.isoformat(), days, created, secs, status, by, clicks, subs]
-
-
-def test_trials_status_counts_minutes_and_time_to_first_conversation():
-    d = lambda n: NOW - timedelta(days=n)  # noqa: E731
-    rows = _rows(
-        trials=[
-            trial("a", d(1), email="a@x.co", secs=600, created=d(1.5).isoformat()),  # running, 10 min, 12 h
-            trial("b", d(3), secs=7200),  # 120 min: ended by minutes
-            trial("c", d(9), secs=60),  # 7 days over
-            trial("d", d(5), secs=7300, status="active"),  # paying wins over minutes
-            trial("e", d(2), status="canceled"),  # not paying, running
-            trial("f", d(4), secs=60, by="days", clicks=2),  # the server says days, though minutes are low
-            trial("g", d(2), secs=60, by="minutes", clicks=1, subs=1),  # event wins over inference
-        ]
-    )
-    t = sm.derive(rows, NOW)["trials"]
-    assert (t["started"], t["running"], t["ended_minutes"], t["ended_days"]) == (7, 2, 2, 2)
-    assert t["subscribed"] == {"k": 1, "n": 7}
-    assert t["paywall"] == {
-        "saw": {"k": 2, "n": 7},
-        "clicked": {"k": 2, "n": 7},
-        "subscribed": {"k": 2, "n": 7},  # d is active, g has a subscription_started
-    }
-    assert t["minutes"]["median"] == 1.0
-    assert t["hours_to_first_conversation"] == 12.0
-    assert [p["status"] for p in t["people"]] == [
-        "trial",
-        "ended-minutes",
-        "ended-days",
-        "paying",
-        "trial",
-        "ended-days",
-        "ended-minutes",
-    ]
-    assert [p["inferred"] for p in t["people"]] == [False, True, True, False, False, False, False]
-    assert t["people"][0] == {
-        "email": "a@x.co",
-        "started": "2026-11-23",
-        "minutes": 10.0,
-        "status": "trial",
-        "inferred": False,
-    }
-
-
-def test_trials_and_invites_are_none_until_their_events_exist():
+def test_invites_are_none_until_their_events_exist():
     d = sm.derive(_rows(), NOW)
-    assert d["trials"] is None and d["invites"] is None
+    assert d["invites"] is None
 
 
 def test_invites_totals_and_per_referrer_table():
@@ -908,12 +811,10 @@ def test_invites_default_filters_the_referrer_identity_lookup(monkeypatch):
     assert sm._internal_filter() not in team_query
 
 
-def test_trials_and_invites_queries_read_the_new_events_with_the_team_filter():
+def test_invite_queries_read_the_new_events_with_the_team_filter():
     qs = sm.build_queries()
-    assert "'trial_started'" in qs["trials"] and "interval 60 day" in qs["trials"]
     for e in ("referral_link_copied", "referral_applied", "referred_by_applied", "spark_referrer", "'capped'"):
         assert e in qs["invites"]
-    assert f"limit {sm.INSTALL_CAP}" in qs["trials"]
     assert qs["invites"].count("person_id not in") >= 3 or "1 = 1" in qs["invites"]
 
 
@@ -1086,7 +987,7 @@ async def test_authoritative_company_account_excludes_voice_and_install_history_
 
     async def query(stem, sql, **_kwargs):
         if not stem.removesuffix("_team").endswith("_conversations"):
-            return _ok([])
+            return {**_ok([]), "as_of": NOW.isoformat()}
         direct = re.search(r"distinct_id not in \(([^)]+)\)", sql)
         aliases = re.search(
             r"person_id not in \(select person_id from person_distinct_ids where distinct_id in \(([^)]+)\)", sql
@@ -1142,7 +1043,7 @@ async def test_refresh_rechecks_exclusions_before_reusing_still_fresh_posthog_ro
     async def posthog(*_args, **_kwargs):
         nonlocal tick
         tick += 0.01
-        return _ok([])
+        return {**_ok([]), "as_of": NOW.isoformat()}
 
     endpoint = AsyncMock(side_effect=posthog)
     monkeypatch.setattr(sm.spark_accounts, "account_rows", accounts)
@@ -1173,3 +1074,97 @@ async def test_refresh_rechecks_exclusions_before_reusing_still_fresh_posthog_ro
     assert errors == [{"domain": "dynamodb:accounts", "reason": "read failed"}]
     assert accounts.await_count == 3
     endpoint.assert_not_awaited()
+
+
+def test_quality_groups_at_the_selected_range_without_summing_distinct_people():
+    data = sm.derive(
+        _rows(
+            quality=[
+                [7, "crash", "1.2.3", "windows", 1, 1],
+                [30, "crash", "1.2.3", "windows", 5, 2],
+                [30, "version", "1.2.3", "", 4, 1],
+                [30, "platform", "windows", "", 2, 1],
+                [30, "provider", "claude", "", 3, 1],
+                [30, "failure", "auth", "", 2, 0],
+                [30, "problem", "permission.fullDiskAccess", "", 3, 0],
+                [30, "opened", "1.2.3", "windows", 11, 6],
+                [30, "opened", "1.2.0", "mac", 0, 0],
+            ]
+        ),
+        NOW,
+        days=30,
+    )
+    assert data["quality"] == {
+        "days": 30,
+        "by_version": [{"key": "1.2.3", "success": {"k": 4, "n": 5}}],
+        "by_platform": [{"key": "windows", "success": {"k": 2, "n": 3}}],
+        "by_provider": [{"key": "claude", "success": {"k": 3, "n": 4}}],
+        "failed_reasons": [{"key": "auth", "count": 2}],
+        "problem_kinds": [{"key": "permission.fullDiskAccess", "count": 3}],
+        "crashes": [{"version": "1.2.3", "platform": "windows", "people": 2, "reports": 5}],
+        "versions": [{"version": "1.2.3", "platform": "windows", "people": 6}],
+    }
+
+
+async def test_growth_hides_account_counts_when_cached_scan_precedes_new_posthog_snapshot(monkeypatch):
+    class Clock(datetime):
+        current = NOW
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(sm, "datetime", Clock)
+    iid = "ba81e000-370c-412c-8442-aaaabbbbcccc"
+    launch = NOW - timedelta(days=2)
+    milestone = NOW - timedelta(days=1)
+    scan = AsyncMock(
+        return_value=[{"user_id": "user_a", "os_install_ids": {iid}, "os_trial_started_at": int(milestone.timestamp())}]
+    )
+    monkeypatch.setattr(sm.spark_accounts, "account_rows", scan)
+
+    async def stripe(now):
+        return sm.spark_money.StripeFacts(
+            [], [], [], ({"user_id": "user_a", "paid_at": int(milestone.timestamp())},), as_of=now
+        )
+
+    monkeypatch.setattr(sm.spark_money, "stripe_facts", stripe)
+    monkeypatch.setattr(sm.spark_money, "openai_costs", AsyncMock(return_value=None))
+
+    async def endpoint(stem, sql, **kwargs):
+        rows = {
+            "growth_installs": [[iid, launch.isoformat(), None, None, None, "user_a"]],
+            "growth_voice": [["user_a", milestone.isoformat()]],
+        }.get(stem.split("_", 2)[-1], [])
+        return {**_ok(rows), "as_of": Clock.current.isoformat()}
+
+    with patch("core.services.posthog_admin.endpoint", endpoint):
+        fresh, _, _ = await sm.compute()
+        assert [step["n"] for step in fresh["growth"]["steps"]] == [0, 0, 1, 1, 0, 1, 1, 1]
+        assert fresh["growth"]["channels"] == [{"channel": "unknown", "installs": 1}]
+        Clock.current += timedelta(minutes=1)
+        sm._posthog_cache.clear()  # Refresh PostHog independently of the still-valid account cache.
+        stale, state, errors = await sm.compute(days=30)
+
+    scan.assert_awaited_once_with(consistent=True)
+    assert stale["growth"]["through"] == Clock.current.isoformat()
+    assert [step["n"] for step in stale["growth"]["steps"]] == [0, 0, 1, None, 0, None, None, None]
+    assert stale["growth"]["channels"] is None
+    assert state == "partial"
+    assert {"domain": "dynamodb:growth_accounts", "reason": "window coverage unavailable"} in errors
+
+
+@pytest.mark.asyncio
+async def test_refresh_omits_retired_dashboard_queries_and_payload():
+    retired = ("setup_steps", "tasks_unfinished", "trials", "success_provider")
+
+    async def respond(stem, _sql, **_):
+        result = _ok([])
+        if stem.endswith(tuple(f"_{key}" for key in retired)):
+            result["error"] = "obsolete endpoint"
+        return result
+
+    with patch.object(sm.posthog_admin, "endpoint", side_effect=respond):
+        data, state, _ = await sm.compute()
+    assert state == "ok"
+    assert not {"setup", "trials", "success", "funnel", "channels", "time_to_first_task", "heard_from"} & data.keys()

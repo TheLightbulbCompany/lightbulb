@@ -158,6 +158,11 @@ export class ServiceStack extends cdk.Stack {
           resources: [`${sparkBucket}/data/*`],
         }),
         new iam.PolicyStatement({
+          sid: "SparkStoreS3ReadTraces",
+          actions: ["s3:GetObject"],
+          resources: [`${sparkBucket}/data/traces/*`],
+        }),
+        new iam.PolicyStatement({
           sid: "SparkStoreS3List",
           actions: ["s3:ListBucket"],
           resources: [sparkBucket],

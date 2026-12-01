@@ -141,7 +141,19 @@ export interface MoneyData {
   }[];
 }
 
+export type SparkQuality = {
+  days: number;
+  by_version: { key: string; success: Kn }[];
+  by_platform: { key: string; success: Kn }[];
+  by_provider: { key: string; success: Kn }[];
+  failed_reasons: { key: string; count: number }[];
+  problem_kinds: { key: string; count: number }[];
+  crashes: { version: string; platform: string; people: number; reports: number }[];
+  versions: { version: string; platform: string; people: number }[];
+};
+
 export interface SparkData {
+  quality?: SparkQuality;
   overview?: Overview | null;
   usage?: Usage | null;
   activity_through?: string;

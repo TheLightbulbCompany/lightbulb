@@ -204,8 +204,8 @@ def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account(
 
 def test_queries_define_human_task_and_bound_scans():
     qs = sm.build_queries()
-    assert len(qs) <= 17  # legacy queries plus conversations and voice cost
-    for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version"):
+    assert len(qs) <= 18  # legacy queries, conversations, voice cost and range-aware Quality
+    for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version", "quality"):
         assert "!= 'automation'" in qs[name], name
     assert ">= 2" in qs["doers_weekly"] and "uniq(toDate(toTimeZone(timestamp, 'UTC')))" in qs["doers_weekly"]
     assert "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)" in qs["doers_weekly"]
@@ -1173,3 +1173,33 @@ async def test_refresh_rechecks_exclusions_before_reusing_still_fresh_posthog_ro
     assert errors == [{"domain": "dynamodb:accounts", "reason": "read failed"}]
     assert accounts.await_count == 3
     endpoint.assert_not_awaited()
+
+
+def test_quality_groups_at_the_selected_range_without_summing_distinct_people():
+    data = sm.derive(
+        _rows(
+            quality=[
+                [7, "crash", "1.2.3", "windows", 1, 1],
+                [30, "crash", "1.2.3", "windows", 5, 2],
+                [30, "version", "1.2.3", "", 4, 1],
+                [30, "platform", "windows", "", 2, 1],
+                [30, "provider", "claude", "", 3, 1],
+                [30, "failure", "auth", "", 2, 0],
+                [30, "problem", "permission.fullDiskAccess", "", 3, 0],
+                [30, "opened", "1.2.3", "windows", 11, 6],
+                [30, "opened", "1.2.0", "mac", 0, 0],
+            ]
+        ),
+        NOW,
+        days=30,
+    )
+    assert data["quality"] == {
+        "days": 30,
+        "by_version": [{"key": "1.2.3", "success": {"k": 4, "n": 5}}],
+        "by_platform": [{"key": "windows", "success": {"k": 2, "n": 3}}],
+        "by_provider": [{"key": "claude", "success": {"k": 3, "n": 4}}],
+        "failed_reasons": [{"key": "auth", "count": 2}],
+        "problem_kinds": [{"key": "permission.fullDiskAccess", "count": 3}],
+        "crashes": [{"version": "1.2.3", "platform": "windows", "people": 2, "reports": 5}],
+        "versions": [{"version": "1.2.3", "platform": "windows", "people": 6}],
+    }

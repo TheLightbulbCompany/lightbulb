@@ -31,7 +31,7 @@ from typing import Any, NamedTuple
 from core.config import settings
 from core.services import posthog_admin
 from core.services.ops import envelope as env
-from core.services.ops import spark_accounts, spark_money, spark_usage
+from core.services.ops import spark_accounts, spark_money, spark_quality, spark_usage
 from core.services.ops.growth import _hogql_filter, _monday, _parse_ts, _utc_date, _weeks
 
 WEEKS = 12
@@ -67,6 +67,7 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "success_version": ("success",),
     "success_provider": ("success",),
     "problems": ("success", "brain_unavailable_installs_24h"),
+    "quality": ("quality",),
     "downloads": ("downloads",),
     "voice_monthly": ("money",),
     "voice_cost": (),  # Money exposes availability for each source separately.
@@ -224,6 +225,7 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
                        where event = 'brain_chosen' and {wa} and timestamp >= now() - interval 180 day
                        group by person_id) as p on t.person_id = p.person_id
             group by k limit 50""",
+        "quality": spark_quality.query(w, _account_filter()),
         # Last 7d: task_failed by reason and problem_raised by kind, with the distinct installs
         # (properties.install_id) that raised each in the last 24h (brain.unavailable -> headline).
         "problems": f"""
@@ -833,6 +835,7 @@ def derive(
         if conversations is not None and accounts is not None
         else None,
         "usage": spark_usage.usage(conversations, snapshot, days) if conversations is not None else None,
+        "quality": spark_quality.derive(rows.get("quality", []), days),
         "generated_at": now.isoformat(),
         "wad": {
             "last7": per7.get("last7", 0),
@@ -964,6 +967,8 @@ async def _refresh_posthog(
                     return {**result, "error": "conversation row limit reached"}
                 if n == "voice_cost" and len(result["results"]) >= VOICE_COST_CAP:
                     return {**result, "error": "voice cost row limit reached"}
+                if n == "quality" and len(result["results"]) >= spark_quality.ROW_CAP:
+                    return {**result, "error": "quality row limit reached"}
             return result
 
     results = dict(zip(queries, await asyncio.gather(*(run(n, q) for n, q in queries.items()))))

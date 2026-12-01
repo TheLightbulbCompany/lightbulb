@@ -97,25 +97,54 @@ describe("spark page", () => {
     }
   });
 
-  it("keeps the Quality panels available on their tab", async () => {
+  it("renders Quality from PostHog at the selected range with the team filter honored", async () => {
     getSpark.mockResolvedValue({
-      data: { generated_at: "now", truncated: false },
+      data: {
+        quality: {
+          days: 30,
+          by_version: [{ key: "1.2.3", success: { k: 4, n: 5 } }],
+          by_platform: [{ key: "windows", success: { k: 2, n: 3 } }],
+          by_provider: [{ key: "claude", success: { k: 3, n: 4 } }],
+          failed_reasons: [{ key: "auth", count: 2 }],
+          problem_kinds: [{ key: "permission.fullDiskAccess", count: 3 }],
+          crashes: [{ version: "1.2.3", platform: "windows", people: 2, reports: 5 }],
+          versions: [{ version: "1.2.3", platform: "windows", people: 6 }, { version: "1.2.0", platform: "mac", people: 0 }],
+        },
+      },
+      source_state: "ok",
+      errors: [],
+    });
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "quality", days: "30", team: "1" }) }));
+    expect(getSpark).toHaveBeenCalledWith("t", 30, true);
+    const quality = within(screen.getByRole("region", { name: "Quality metrics" }));
+    expect(quality.getByText(/PostHog.*Last 30 days/)).toBeTruthy();
+    expect(quality.getByRole("row", { name: "1.2.3 4 / 5 (80%)" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Windows 2 / 3 (67%)" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Claude 3 / 4 (75%)" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Brain authentication failed 2" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "Full Disk Access missing 3" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "1.2.3 Windows 2 5" })).toBeTruthy();
+    expect(quality.getByRole("row", { name: "1.2.3 Windows 6" })).toBeTruthy();
+    expect(quality.queryByText("1.2.0")).toBeNull();
+  });
+
+  it("shows empty Quality data separately from an unavailable read", async () => {
+    getSpark.mockResolvedValue({
+      data: { quality: { days: 7, by_version: [], by_platform: [], by_provider: [], failed_reasons: [], problem_kinds: [], crashes: [], versions: [] } },
       source_state: "ok",
       errors: [],
     });
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "quality" }) }));
-    for (const panel of ["Reliability", "Signals", "Setup", "Sources"]) {
-      expect(screen.getByText(`${panel} ok`)).toBeTruthy();
-    }
+    expect(screen.getAllByText("Nothing in this period")).toHaveLength(7);
   });
 
-  it.each(["growth", "quality"])("warns about the install cap on %s", async (tab) => {
+  it("warns about the install cap on Growth", async () => {
     getSpark.mockResolvedValue({
       data: { generated_at: "now", truncated: true },
       source_state: "ok",
       errors: [],
     });
-    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab }) }));
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "growth" }) }));
     expect(screen.getByText(/older installs are missing/)).toBeTruthy();
   });
 
@@ -128,7 +157,7 @@ describe("spark page", () => {
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "quality" }) }));
     expect(screen.getByRole("alert").textContent).toContain("posthog:subs: timeout");
     expect(screen.getByRole("alert").textContent).not.toContain("marked below");
-    expect(screen.getByText("Setup ok")).toBeTruthy();
+    expect(screen.getByText("Quality metrics are unavailable.")).toBeTruthy();
   });
 
   it("shows the error banner and no figures when queries failed", async () => {

@@ -7,9 +7,10 @@ import { getSpark } from "../_lib/api";
 import { Header, type SparkTab } from "./header";
 import { Money } from "./money";
 import { Overview } from "./overview";
+import { Quality } from "./quality";
 import { Usage } from "./usage";
 import { DoersChart } from "./charts";
-import { Channels, Cohorts, Funnel, Headline, Invites, People, Reliability, Setup, Signals, Sources } from "./sections";
+import { Channels, Cohorts, Funnel, Headline, Invites, People } from "./sections";
 
 export const dynamic = "force-dynamic";
 // The backend may take up to 25 seconds (the first load after a query changes); the API gateway allows 30.
@@ -56,11 +57,11 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
         />
       ) : null}
 
-      {data && (tab === "growth" || tab === "quality") ? (
-        <p className="text-sm text-muted-foreground">These panels use their own reporting periods. The date range above applies to rolling Overview, Usage and Money metrics.</p>
+      {data && tab === "growth" ? (
+        <p className="text-sm text-muted-foreground">These panels use their own reporting periods. The date range above applies to rolling Overview, Usage, Money and Quality metrics.</p>
       ) : null}
 
-      {data?.truncated && (tab === "growth" || tab === "quality") ? (
+      {data?.truncated && tab === "growth" ? (
         <p className="text-sm text-destructive">The install list reached 5,000 entries. Some older installs are missing from these metrics.</p>
       ) : null}
 
@@ -116,20 +117,7 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
       ) : null}
 
       {data && tab === "quality" ? (
-        <>
-          <Section title="Reliability" keys={["success"]} off={off}>
-            <Reliability data={data} />
-          </Section>
-          <Section title="Signals" keys={["signals"]} off={off}>
-            <Signals data={data} />
-          </Section>
-          <Section title="Setup" keys={["setup", "time_to_first_task"]} off={off}>
-            <Setup data={data} />
-          </Section>
-          <Section title="Sources" keys={["heard_from"]} off={off}>
-            <Sources data={data} />
-          </Section>
-        </>
+        <Quality data={off.includes("quality") ? null : data.quality ?? null} days={days} />
       ) : null}
 
       {data && tab === "usage" ? (

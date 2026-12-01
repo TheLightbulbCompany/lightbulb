@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import jwt
@@ -74,7 +75,9 @@ def spark_sources(app, monkeypatch):
     spark_metrics._cache.clear()
     spark_metrics._posthog_cache.clear()
     monkeypatch.setattr(spark_metrics, "_account_cache", None)
-    endpoint = AsyncMock(return_value={"results": [], "stubbed": False, "error": None})
+    endpoint = AsyncMock(
+        return_value={"results": [], "as_of": datetime.now(UTC).isoformat(), "stubbed": False, "error": None}
+    )
     accounts = AsyncMock(return_value=[])
     monkeypatch.setattr("core.services.posthog_admin.endpoint", endpoint)
     monkeypatch.setattr("core.services.ops.spark_accounts.account_rows", accounts)

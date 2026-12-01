@@ -4,6 +4,7 @@ through the PostHog bridge. PostHog is always a fake client; DynamoDB is moto.""
 import asyncio
 import json
 import uuid
+from datetime import datetime, timezone
 
 import boto3
 import pytest
@@ -875,3 +876,46 @@ async def test_redelivered_user_created_after_user_deleted_does_not_restore_the_
     assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
     assert (await post("msg_c", created)) == {"status": "duplicate"}  # the same delivery again
     assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
+
+
+async def test_durable_windows_crash_acknowledges_capture_and_deduplicates_replay(ph, ddb, monkeypatch):
+    accepted = []
+    capture_ok = False
+
+    async def capture(**kwargs):
+        accepted.append(kwargs)
+        return capture_ok
+
+    monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
+    report = {
+        "crashId": str(uuid.uuid4()),
+        "crashDay": datetime.now(timezone.utc).date().isoformat(),
+        "platform": "windows",
+    }
+    props = {"kind": "crash", "dump": SENTENCE}
+    assert (await send("problem_raised", props, **report)).status_code == 503
+    capture_ok = True
+    assert (await send("problem_raised", props, A, **report)).status_code == 202
+    assert accepted[0] == accepted[1]
+    assert accepted[0]["install_id"] == INSTALL
+    assert accepted[0]["properties"]["kind"] == "crash"
+    assert "dump" not in accepted[0]["properties"]
+    assert ph.named("problem_raised") == []
+
+
+async def test_durable_crash_retries_a_failed_privacy_read_without_uploading(ph, ddb, monkeypatch):
+    from core.observability import spark_store
+
+    async def failed_read(_):
+        return None
+
+    report = {
+        "crashId": str(uuid.uuid4()),
+        "crashDay": datetime.now(timezone.utc).date().isoformat(),
+        "platform": "windows",
+    }
+    ddb.put_item(Item={"user_id": "user_a", "os_analytics_off": True})
+    assert (await send("problem_raised", {"kind": "crash"}, A, **report)).status_code == 202
+    monkeypatch.setattr(spark_store, "_row", failed_read)
+    assert (await send("problem_raised", {"kind": "crash"}, A, **report)).status_code == 503
+    assert not ph.captures

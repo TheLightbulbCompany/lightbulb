@@ -13,6 +13,7 @@ import logging
 import re
 import time
 import uuid
+from datetime import date, datetime, timezone
 from typing import Any, Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -687,23 +688,38 @@ def _unreleased(body: dict) -> bool:
 async def post_event(request: Request, auth: AuthContext | None = Depends(get_optional_human_session)) -> Response:
     """One product event from the app, for PostHog. Anyone may call it: with a valid session bearer the event
     is the person's, otherwise the install's. Only allow-listed events and properties are sent
-    (`spark_events.APP_EVENTS`). A well-formed body is always 204, sent, dropped or rate-limited alike."""
+    (`spark_events.APP_EVENTS`). Legacy clients get 204, sent, dropped or rate-limited alike. Durable Windows crash reports get 202
+    on capture or privacy discard, and a retryable status when capture is unavailable."""
     opt_at = time.time_ns()  # when the request arrived: orders it against other usage-data choices
     body, install_id = await _capped_body(request, EVENT_MAX_BYTES, "invalid_event")
     distinct_id = auth.user_id if auth else install_id
+    crash_id = _install_id(body.get("crashId"))
+    durable_crash = (
+        crash_id is not None
+        and body.get("event") == "problem_raised"
+        and body.get("platform") == "windows"
+        and spark_events.allowed_properties("problem_raised", body.get("properties")).get("kind") == "crash"
+    )
     if auth and body.get("event") == "analytics_optout_set":  # privacy: never lost to the rate limit
         on = spark_events.allowed_properties("analytics_optout_set", body.get("properties")).get("on")
         if on is False:
             os_voice.spawn(os_voice.stop_transcripts(auth.user_id, opt_at))
         elif on is True:
             os_voice.spawn(os_voice.clear_opt_out(auth.user_id, opt_at))
-    if auth and body.get("event") != "analytics_optout_set" and await spark_store.opted_out(auth.user_id):
-        return Response(status_code=204)  # an opted-out or deleted account sends nothing
+    if auth and body.get("event") != "analytics_optout_set":
+        if durable_crash:
+            optout = await spark_store.analytics_optout_status(auth.user_id)
+            if optout is None:
+                return Response(status_code=503)  # fail closed, but retry a read failure
+            if optout:
+                return Response(status_code=202)  # deliberately discard and close the client's pending report
+        elif await spark_store.opted_out(auth.user_id):
+            return Response(status_code=204)
     if _unreleased(body):  # after the opt-out above; a 204 like any dropped event, so the app's gates behave the same
         put_metric("spark_events.dropped_no_release_version")
         return Response(status_code=204)
     if (not auth and not _PER_IP.allow(_extract_caller_ip(request))) or not _PER_ID.allow(distinct_id):
-        return Response(status_code=204)
+        return Response(status_code=429 if durable_crash else 204)
     try:
         if auth and await _link_install(auth.user_id, install_id):
             product_analytics.alias_product_person(person_id=auth.user_id, anonymous_id=install_id)
@@ -711,6 +727,20 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
         if isinstance(event, str) and event in spark_events.APP_EVENTS:
             props = spark_events.allowed_properties(event, body.get("properties"))
             props |= {"install_id": install_id, "product": spark_events.PRODUCT} | spark_events.common_properties(body)
+            if durable_crash:
+                # Same install, UUID and UTC date even when a retry crosses midnight or sign-in.
+                crash_day = body.get("crashDay")
+                try:
+                    day = date.fromisoformat(crash_day)
+                    if day.isoformat() != crash_day or day > datetime.now(timezone.utc).date():
+                        raise ValueError("invalid crash day")
+                except (TypeError, ValueError):
+                    return Response(status_code=400)
+                event_uuid = str(uuid.uuid5(spark_events.NS, f"windows_crash:{install_id}:{crash_id}"))
+                captured = await product_analytics.capture_durable_crash(
+                    install_id=install_id, properties=props, event_uuid=event_uuid, day=day
+                )
+                return Response(status_code=202 if captured else 503)
             day = time.strftime("%Y-%m-%d", time.gmtime())
             # PostHog drops a repeated uuid: app_opened once a day, a stop once per task, a feature once a day.
             key = {
@@ -729,7 +759,7 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
                 os_voice.spawn(os_voice.mark_task(auth.user_id, props["task_id"]))  # a valid id: allowed_properties
     except Exception:  # noqa: BLE001  analytics never fails the app
         logger.warning("os event not captured", exc_info=True)
-    return Response(status_code=204)
+    return Response(status_code=503 if durable_crash else 204)
 
 
 CHANNEL = re.compile(r"[a-z0-9-]{2,32}")

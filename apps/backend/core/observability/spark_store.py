@@ -382,8 +382,13 @@ async def allowed(user_id: str) -> bool:
 async def opted_out(user_id: str) -> bool:
     """Has this person turned usage data off or deleted their account. No row yet is not opted out (a person
     signing in has no row until their account is read); an error reads True."""
+    return await analytics_optout_status(user_id) is not False
+
+
+async def analytics_optout_status(user_id: str) -> bool | None:
+    """The explicit account choice or deletion. None means the read failed."""
     item = await _row(user_id)
-    return item is None or bool(item.get("os_analytics_off") or item.get("os_deleted_at"))
+    return None if item is None else bool(item.get("os_analytics_off") or item.get("os_deleted_at"))
 
 
 # --- write and delete ---------------------------------------------------------------------------------------

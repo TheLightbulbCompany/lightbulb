@@ -588,6 +588,7 @@ async def test_an_off_arriving_after_a_newer_on_ends_on_and_deletes_nothing(tabl
     await os_voice._flush(s)
     await os_voice.stop_transcripts("user_a", 1)  # the earlier choice arrives late
     assert "os_analytics_off" not in row() and row()["os_analytics_at"] == 2
+    assert row()["os_analytics_withdrawn_at"] == 1
     assert [r["text"] for r in rows(table)] == ["written after the on"]
 
 

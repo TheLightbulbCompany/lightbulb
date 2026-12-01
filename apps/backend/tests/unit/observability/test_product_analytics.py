@@ -199,9 +199,9 @@ async def test_crash_capture_requires_a_posthog_ingestion_ack(monkeypatch):
         "properties": {"kind": "crash"},
         "day": date(2026, 11, 30),
     }
-    for attempt in range(1, 6):
-        assert not await product_analytics.capture_durable_crash(**values, attempt=attempt)
-    assert await product_analytics.capture_durable_crash(**values, attempt=6)
+    expected = ["retry", "retry", "drop", "retry", "retry", "accepted"]
+    for attempt, outcome in enumerate(expected, 1):
+        assert await product_analytics.capture_durable_crash(**values, attempt=attempt) == outcome
     first = requests[0]
     assert all(batch == first for batch in requests)
     assert first[0]["distinct_id"] == "anon-install"

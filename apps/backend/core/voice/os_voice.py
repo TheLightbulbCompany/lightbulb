@@ -752,12 +752,13 @@ async def _set_opt_out(user_id: str, off: bool, at: int) -> bool:
     """Mark (or unmark) the person's users row `os_analytics_off`; a person with no row gets none. `at` is when
     the request arrived (ns): the row keeps the newest choice in `os_analytics_at`, and a write older than it
     is ignored (a tie goes to "off"), so two backend tasks applying an off and an on out of order still end on the later one.
+    The last withdrawal is also kept separately for crash reports.
     Returns whether the person's choice is "off" now or this write applied (the caller deletes only then)."""
     try:
         await run_in_thread(
             get_table("users").update_item,
             Key={"user_id": user_id},
-            UpdateExpression="SET os_analytics_at = :at, os_analytics_off = :t"
+            UpdateExpression="SET os_analytics_at = :at, os_analytics_off = :t, os_analytics_withdrawn_at = :at"
             if off
             else "SET os_analytics_at = :at REMOVE os_analytics_off",
             ConditionExpression="attribute_exists(user_id)"
@@ -774,13 +775,47 @@ async def _set_opt_out(user_id: str, off: bool, at: int) -> bool:
         item = e.response.get("Item")
         if not item:  # no users row: nothing to order against
             return True
+        if off and not item.get("os_analytics_off"):
+            # A newer enable won. Remember the earlier withdrawal without changing the current choice.
+            try:
+                await run_in_thread(
+                    get_table("users").update_item,
+                    Key={"user_id": user_id},
+                    UpdateExpression="SET os_analytics_withdrawn_at = :at",
+                    ConditionExpression="attribute_exists(user_id) AND attribute_not_exists(os_analytics_off)"
+                    " AND (attribute_not_exists(os_analytics_withdrawn_at) OR os_analytics_withdrawn_at < :at)",
+                    ExpressionAttributeValues={":at": at},
+                )
+            except ClientError as withdrawal_error:
+                code = withdrawal_error.response.get("Error", {}).get("Code")
+                if code != "ConditionalCheckFailedException":
+                    put_metric("os_voice.opt_out_write_failed")
+                    logger.warning("os voice withdrawal write failed: %s", code)
         return off and bool(item.get("os_analytics_off"))  # a newer choice landed: this one is stale
     return True
 
 
 async def clear_opt_out(user_id: str, at: int) -> None:
     """The person turned usage data back on: their sessions may save turns again."""
-    await _set_opt_out(user_id, False, at)
+    # An existing off row may hold the withdrawal only in the choice timestamp. Copy it atomically
+    # as that choice is replaced. The usual update handles rows that already record withdrawals.
+    try:
+        await run_in_thread(
+            get_table("users").update_item,
+            Key={"user_id": user_id},
+            UpdateExpression="SET os_analytics_withdrawn_at = os_analytics_at, os_analytics_at = :at"
+            " REMOVE os_analytics_off",
+            ConditionExpression="os_analytics_off = :t AND os_analytics_at < :at"
+            " AND attribute_not_exists(os_analytics_withdrawn_at)",
+            ExpressionAttributeValues={":at": at, ":t": True},
+        )
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code")
+        if code == "ConditionalCheckFailedException":
+            await _set_opt_out(user_id, False, at)
+        else:
+            put_metric("os_voice.opt_out_write_failed")
+            logger.warning("os voice opt-out write failed: %s", code)
 
 
 async def stop_transcripts(user_id: str, at: int) -> None:

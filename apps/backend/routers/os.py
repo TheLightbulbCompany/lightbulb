@@ -735,7 +735,7 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
 
 @router.post("/crash", status_code=202, operation_id="os_crash")
 async def post_crash(request: Request, auth: AuthContext | None = Depends(get_optional_human_session)) -> Response:
-    """202 means Capture v1 accepted this UUID. 410 closes a report discarded for privacy."""
+    """202 acknowledges capture, 422 closes a permanent capture drop, and 410 closes a privacy discard."""
     body, install_id = await _capped_body(request, EVENT_MAX_BYTES, "invalid_crash")
     crash_id = _install_id(body.get("crashId"))
     crashed_at = body.get("crashedAt")
@@ -771,14 +771,14 @@ async def post_crash(request: Request, auth: AuthContext | None = Depends(get_op
     common |= spark_events.common_properties({"appVersion": body.get("crashVersion")})
     props = common | {"kind": "crash", "install_id": install_id, "product": spark_events.PRODUCT}
     event_uuid = str(uuid.uuid5(spark_events.NS, f"windows_crash:{install_id}:{crash_id}"))
-    captured = await product_analytics.capture_durable_crash(
+    outcome = await product_analytics.capture_durable_crash(
         distinct_id=distinct_id,
         properties=props,
         event_uuid=event_uuid,
         day=datetime.fromtimestamp(crashed_at / 1000, timezone.utc).date(),
         attempt=attempt,
     )
-    return Response(status_code=202 if captured else 503)
+    return Response(status_code={"accepted": 202, "drop": 422, "retry": 503}[outcome])
 
 
 CHANNEL = re.compile(r"[a-z0-9-]{2,32}")

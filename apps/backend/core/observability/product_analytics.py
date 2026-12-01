@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import date, datetime, time, timezone
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -110,10 +110,10 @@ def capture_product_event(
 
 async def capture_durable_crash(
     *, distinct_id: str, properties: dict, event_uuid: str, day: date, attempt: int
-) -> bool:
-    """Acknowledge only when PostHog accepts the crash, without changing the normal SDK outbox."""
+) -> Literal["accepted", "drop", "retry"]:
+    """Return the outcome for this UUID, independently of the normal SDK outbox."""
     if not settings.POSTHOG_PROJECT_WRITE_KEY:
-        return False
+        return "retry"
     from posthog.request import determine_server_host
 
     host = determine_server_host(settings.POSTHOG_HOST or "https://us.posthog.com")
@@ -146,16 +146,19 @@ async def capture_durable_crash(
                 },
             )
             if res.status_code != 200:
-                return False
+                return "retry"
             # Capture v1 documents affirmative results per UUID. A batch-level 200 cannot close the report.
             # https://posthog.com/docs/api/capture-v1#per-event-results
             data = res.json()
             results = data.get("results") if isinstance(data, dict) else None
             result = results.get(event_uuid) if isinstance(results, dict) else None
-            return isinstance(result, dict) and result.get("result") in ("ok", "warning")
+            outcome = result.get("result") if isinstance(result, dict) else None
+            if outcome in ("ok", "warning"):
+                return "accepted"
+            return "drop" if outcome == "drop" else "retry"
     except (httpx.HTTPError, ValueError):
         logger.warning("PostHog crash capture unavailable")
-        return False
+        return "retry"
 
 
 def alias_product_person(*, person_id: str, anonymous_id: str) -> None:

@@ -363,7 +363,7 @@ async def _row(user_id: str) -> dict | None:
             await run_in_thread(
                 get_table("users").get_item,
                 Key={"user_id": user_id},
-                ProjectionExpression="user_id, os_analytics_off, os_analytics_at, os_deleted_at",
+                ProjectionExpression="user_id, os_analytics_off, os_analytics_at, os_analytics_withdrawn_at, os_deleted_at",
                 ConsistentRead=True,
             )
         ).get("Item") or {}
@@ -392,16 +392,18 @@ async def analytics_optout_status(user_id: str) -> bool | None:
 
 
 async def crash_optout_status(user_id: str, crashed_at_ms: int) -> bool | None:
-    """Discard reports that predate a newer account consent choice, even if consent was restored."""
+    """True discards a report, False allows it, and None defers until consent can be confirmed."""
     item = await _row(user_id)
     if item is None:
         return None
-    return bool(
-        not item
-        or item.get("os_analytics_off")
-        or item.get("os_deleted_at")
-        or item.get("os_analytics_at", 0) >= crashed_at_ms * 1_000_000
-    )
+    if not item or item.get("os_deleted_at"):
+        return True
+    off = item.get("os_analytics_off")
+    withdrawn_at = max(item.get("os_analytics_withdrawn_at", 0), item.get("os_analytics_at", 0) if off else 0)
+    if withdrawn_at >= crashed_at_ms * 1_000_000:
+        return True
+    # A crash after the last withdrawal may follow a local enable that has yet to reach us.
+    return None if off else False
 
 
 # --- write and delete ---------------------------------------------------------------------------------------

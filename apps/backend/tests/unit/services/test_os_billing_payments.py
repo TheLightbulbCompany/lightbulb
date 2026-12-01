@@ -148,3 +148,25 @@ async def test_refunded_charge_for_another_product_sends_no_event(monkeypatch, c
     await handler(event)
     list_refunds.assert_not_called()
     capture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_invoice_line_fallback_rejects_unattributed_amount(monkeypatch, capture):
+    monkeypatch.setattr("stripe.Subscription.retrieve", Mock(return_value={"metadata": {}}))
+    event = payment_event(
+        "invoice.paid",
+        {
+            "id": "in_mixed",
+            "currency": "usd",
+            "amount_paid": 10000,
+            "subscription": "sub_spark",
+            "lines": {
+                "data": [
+                    {"amount": 200, "metadata": {"product": "spark", "user_id": "user_test"}},
+                    {"amount": 9800, "metadata": {}},
+                ]
+            },
+        },
+    )
+    await os_billing.stripe_handler(event)(event)
+    capture.assert_not_called()

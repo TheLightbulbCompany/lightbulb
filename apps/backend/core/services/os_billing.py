@@ -328,10 +328,10 @@ def _invoice_line_user(invoice: dict) -> str | None:
     users = set()
     for line in lines.get("data") or []:
         metadata = line.get("metadata") or {}
-        if user_id := _spark_user(metadata):
-            users.add(user_id)
-        elif metadata.get("product") or metadata.get("user_id"):
+        user_id = _spark_user(metadata)
+        if user_id is None:
             return None
+        users.add(user_id)
     return users.pop() if len(users) == 1 else None
 
 

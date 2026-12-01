@@ -169,6 +169,7 @@ async def test_openai_costs_paginates_only_verified_live_voice_lines(monkeypatch
     monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
     monkeypatch.setattr(sm.settings, "OPENAI_ADMIN_KEY", "placeholder")
     monkeypatch.setattr(sm.settings, "OPENAI_LIVE_PROJECT_ID", "proj_live")
+    monkeypatch.setattr(sm.settings, "OPENAI_LIVE_BILLING_START_DATE", "2026-11-29")
     monkeypatch.setattr(sm.settings, "OPENAI_LIVE_VOICE_LINE_ITEMS", ["voice, active", "voice, standby"])
     client = httpx.AsyncClient
 
@@ -185,6 +186,7 @@ async def test_openai_costs_paginates_only_verified_live_voice_lines(monkeypatch
         }
 
     def handle(request):
+        assert request.url.params["start_time"] == str(_at("2026-11-29"))
         assert request.url.params.get_list("project_ids") == ["proj_live"]
         assert request.url.params.get_list("line_items") == ["voice, active", "voice, standby"]
         if request.url.params.get("page") is None:
@@ -192,6 +194,7 @@ async def test_openai_costs_paginates_only_verified_live_voice_lines(monkeypatch
                 200,
                 json={
                     "data": [
+                        bucket("2026-11-28", 5, "voice, active"),
                         {"start_time": _at("2026-11-29"), "results": []},
                         bucket("2026-11-30", 0.05, "voice, active"),
                     ],
@@ -209,11 +212,20 @@ async def test_openai_costs_paginates_only_verified_live_voice_lines(monkeypatch
         )
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(**kw, transport=httpx.MockTransport(handle)))
-    assert await sm.openai_costs(_at("2026-11-28"), _at("2026-12-02")) == [
+    costs = await sm.openai_costs(_at("2026-11-28"), _at("2026-12-02"))
+    assert costs == [
         {"day": "2026-11-29", "usd": 0},
         {"day": "2026-11-30", "usd": 0.05},
         {"day": "2026-12-01", "usd": 0.02},
     ]
+    result = sm.money(sm.StripeFacts([], [], []), costs, [], [], NOW, 4)
+    assert result["openai_project"] == {"reported_usd": 0.07, "reported_days": 3, "expected_days": 4}
+    assert result["tiles"]["voice_cost"]["value"] is None
+    assert result["checks"][0]["ok"] is None
+    assert await sm.openai_costs(_at("2026-11-21"), _at("2026-11-29")) == []
+    monkeypatch.setattr(sm.settings, "OPENAI_LIVE_BILLING_START_DATE", "")
+    assert await sm.openai_costs(_at("2026-11-30"), _at("2026-12-02")) is None
+    monkeypatch.setattr(sm.settings, "OPENAI_LIVE_BILLING_START_DATE", "2026-11-29")
     monkeypatch.setattr(sm.settings, "OPENAI_LIVE_VOICE_LINE_ITEMS", [])
     assert await sm.openai_costs(_at("2026-11-30"), _at("2026-12-02")) is None
 

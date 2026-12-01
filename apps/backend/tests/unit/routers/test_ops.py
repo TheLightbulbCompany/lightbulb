@@ -110,7 +110,7 @@ def test_spark_team_param_uses_team_endpoints(client, spark_sources):
     endpoint, accounts = spark_sources
     assert client.get("/api/v1/ops/spark?team=1", headers=_auth("clerk-token")).status_code == 200
     assert endpoint.await_args_list and all(call.args[0].endswith("_team") for call in endpoint.await_args_list)
-    accounts.assert_awaited_once_with()
+    accounts.assert_awaited_once_with(consistent=True)
 
 
 def test_spark_uses_conversation_snapshot_and_current_account_time(client, spark_sources):
@@ -172,7 +172,7 @@ def test_spark_accounts_failure_blocks_default_metrics_and_preserves_team_usage(
     assert body["data"]["usage"]["voice_vs_typed"] == {"voice": 0, "typed": 0}
     assert "downloads" not in body["data"]
     assert "private database details" not in response.text
-    accounts.assert_awaited_once_with()
+    accounts.assert_awaited_once_with(consistent=True)
 
 
 @pytest.mark.parametrize(

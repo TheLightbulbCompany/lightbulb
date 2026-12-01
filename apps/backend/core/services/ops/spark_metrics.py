@@ -979,7 +979,7 @@ async def _refresh_accounts(deadline: float) -> _AccountBatch:
         error = "timeout"
     else:
         try:
-            scanned = await asyncio.wait_for(spark_accounts.account_rows(), left)
+            scanned = await asyncio.wait_for(spark_accounts.account_rows(consistent=True), left)
             excluded_ids = spark_accounts.excluded_distinct_ids(scanned)
             rows = scanned
         except asyncio.TimeoutError:

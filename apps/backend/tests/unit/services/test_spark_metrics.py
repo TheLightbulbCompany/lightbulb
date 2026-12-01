@@ -1298,7 +1298,7 @@ async def test_growth_hides_account_counts_when_cached_scan_precedes_new_posthog
         sm._posthog_cache.clear()  # Refresh PostHog independently of the still-valid account cache.
         stale, state, errors = await sm.compute(days=30)
 
-    scan.assert_awaited_once()
+    scan.assert_awaited_once_with(consistent=True)
     assert stale["growth"]["through"] == Clock.current.isoformat()
     assert [step["n"] for step in stale["growth"]["steps"]] == [0, 0, 1, None, 0, None, None, None]
     assert stale["growth"]["channels"] is None

@@ -29,20 +29,31 @@ def load_secrets() -> dict[str, str]:
     return values
 
 
-async def read_account_rows() -> list[dict]:
+def _bounded_table(short_name: str):
     from core.dynamodb import table_name
-    from core.services.ops.spark_accounts import account_rows
 
     # An asyncio timeout cannot stop boto3's worker thread. Bound the socket and
     # retries so asyncio.run can finish draining its executor and publish the report.
     dynamodb = boto3.resource("dynamodb", config=_AWS_CONFIG)
-    return await account_rows(consistent=True, table=dynamodb.Table(table_name("users")))
+    return dynamodb.Table(table_name(short_name))
+
+
+async def read_account_rows() -> list[dict]:
+    from core.services.ops.spark_accounts import account_rows
+
+    return await account_rows(consistent=True, table=_bounded_table("users"))
+
+
+async def read_voice_sessions(start: int, end: int) -> list[dict] | None:
+    from core.services.ops.spark_checks import read_voice_session_rows
+
+    return await read_voice_session_rows(start, end, table=_bounded_table("containers"))
 
 
 async def run_checks(now: datetime) -> dict:
     from core.services.ops.spark_checks import run_checks as reconcile
 
-    return await reconcile(now, read_account_rows=read_account_rows)
+    return await reconcile(now, read_account_rows=read_account_rows, read_voice_sessions=read_voice_sessions)
 
 
 def configure_sources() -> None:

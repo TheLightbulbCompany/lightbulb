@@ -53,7 +53,10 @@ test("the nightly Lambda runs daily and accesses only its result prefix and read
   expect(statements.filter(statement => String(statement.Action).includes("dynamodb:"))).toEqual([
     expect.objectContaining({
       Action: "dynamodb:Scan",
-      Resource: arn(":dynamodb:us-east-1:123456789012:table/lightbulb-prod-users"),
+      Resource: [
+        arn(":dynamodb:us-east-1:123456789012:table/lightbulb-prod-users"),
+        arn(":dynamodb:us-east-1:123456789012:table/lightbulb-prod-containers"),
+      ],
     }),
   ]);
   expect(statements.filter(statement => String(statement.Action).includes("secretsmanager:"))).toEqual([

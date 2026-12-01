@@ -96,7 +96,9 @@ export class SparkNightlyCheckStack extends cdk.Stack {
       }),
       new iam.PolicyStatement({
         actions: ["dynamodb:Scan"],
-        resources: [this.formatArn({ service: "dynamodb", resource: "table", resourceName: tableName("prod", "users") })],
+        resources: ["users", "containers"].map(name =>
+          this.formatArn({ service: "dynamodb", resource: "table", resourceName: tableName("prod", name) }),
+        ),
       }),
       new iam.PolicyStatement({
         actions: ["secretsmanager:GetSecretValue"],

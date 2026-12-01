@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from botocore.exceptions import ClientError, ReadTimeoutError
 
+from core.dynamodb import table_name
 from core.services.ops import spark_checks, spark_money
 
 from lambdas import spark_nightly_check
@@ -83,11 +84,16 @@ def test_stalled_dynamodb_scan_does_not_prevent_other_results(monkeypatch):
 
     spark_nightly_check.handler({}, None)
 
-    create_resource.assert_called_once()
-    config = create_resource.call_args.kwargs["config"]
-    assert config.connect_timeout <= 2
-    assert config.read_timeout <= 3
-    assert config.retries["total_max_attempts"] == 1
+    assert create_resource.call_count == 2
+    for call in create_resource.call_args_list:
+        config = call.kwargs["config"]
+        assert config.connect_timeout <= 2
+        assert config.read_timeout <= 3
+        assert config.retries["total_max_attempts"] == 1
+    assert {call.args[0] for call in dynamodb.Table.call_args_list} == {
+        table_name("users"),
+        table_name("containers"),
+    }
     assert scan.call_args.kwargs["ConsistentRead"] is True
     s3.put_object.assert_called_once()
     checks = json.loads(s3.put_object.call_args.kwargs["Body"])["checks"]

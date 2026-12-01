@@ -335,8 +335,12 @@ async def end_session(
         "ended_reason": reason,
         "cost_usd": round(cost, 6),
         "priced": "usage" if final_split is not None else "estimate",
-        "session_started_at": int(row["startedAt"]),
     }
+    with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
+        raw_start = row["startedAt"]
+        started_at = int(raw_start)
+        if type(raw_start) is not bool and 0 < started_at <= at and raw_start == started_at:
+            props["session_started_at"] = started_at
     if capacity_rejected:
         props["capacity_rejected"] = True
     for prop, value in (

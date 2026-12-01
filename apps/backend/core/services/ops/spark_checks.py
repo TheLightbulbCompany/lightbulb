@@ -9,6 +9,7 @@ from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid5
 
+from core.dynamodb import get_table, run_in_thread
 from core.observability.spark_events import NS
 from core.services import posthog_admin
 from core.services.ops import spark_accounts, spark_money
@@ -24,6 +25,8 @@ _ACCOUNTS = "Outside accounts"
 _DEV = "Dev leak"
 
 # Production trial resets on 2026-11-30 cleared the counters while retaining PostHog history.
+# The audit records the date, and the full audited amounts were verified before that UTC day began.
+_RESET_COVERAGE_CUTOFF = int(datetime(2026, 11, 30, tzinfo=UTC).timestamp())
 _RESET_SECONDS = {
     "1e45f1dd4bc143c5727f5f23024d1b01962c37107f833d3cc6d2f834eba25e3c": 1318,
     "991ff3f1eb2844594f49e59f68c250296be654b84c32293c650c0641f85ad40d": 800,
@@ -41,6 +44,8 @@ _PROD = f"{_SPARK} and {_hogql_filter('prod')}"
 _CLERK = "startsWith(distinct_id, 'user_')"
 # Fail closed above this limit, before PostHog's page of identities could become a false total.
 _ROW_CAP = 10000
+_VOICE_SCAN_PAGE_CAP = 5
+_VOICE_ROW_PREFIX = "__osvoice__#"
 
 
 def _result(name, ours, theirs, detail="", *, tolerance=0, agrees=True):
@@ -84,7 +89,7 @@ def revenue(stripe, posthog, start, end):
     return _result(_REVENUE, ours, theirs, detail, agrees=agrees)
 
 
-def voice_cost(posthog, openai):
+def voice_cost(posthog, openai, coverage):
     detail = _unavailable(("OpenAI Costs API bucket", openai), ("PostHog voice cost", posthog))
     ours, incomplete, uncertain_day = posthog if posthog is not None else (None, 0, False)
     if incomplete:
@@ -94,6 +99,9 @@ def voice_cost(posthog, openai):
         ours = None
     elif uncertain_day:
         detail = "Voice session billing cannot be assigned to a UTC day."
+        ours = None
+    elif posthog is not None and not coverage:
+        detail = "DynamoDB and PostHog do not establish complete voice-session coverage for the UTC day."
         ours = None
     return _result(
         _COST,
@@ -110,11 +118,11 @@ def voice_seconds(accounts, posthog):
     if detail:
         return _result(_SECONDS, ours, None, detail)
 
-    comparable = {account["user_id"]: posthog.get(account["user_id"], 0) for account in accounts}
+    comparable = {account["user_id"]: posthog.get(account["user_id"], (0, 0)) for account in accounts}
     resets = {uid: _RESET_SECONDS.get(sha256(uid.encode()).hexdigest(), 0) for uid in comparable}
-    if any(comparable[uid] < seconds for uid, seconds in resets.items()):
+    if any(seconds and comparable[uid][1] != seconds for uid, seconds in resets.items()):
         return _result(_SECONDS, ours, None, "PostHog voice history does not cover a recorded trial reset.")
-    adjusted = {uid: seconds - resets[uid] for uid, seconds in comparable.items()}
+    adjusted = {uid: lifetime - resets[uid] for uid, (lifetime, _) in comparable.items()}
     theirs = sum(adjusted.values())
     mismatches = sum(account["voice_s"] != adjusted[account["user_id"]] for account in accounts)
     detail = (
@@ -216,11 +224,55 @@ def _voice_session_cost(rows, start, end):
     return round(cost, 8), incomplete, uncertain_day
 
 
+async def read_voice_session_rows(start: int, end: int, *, table=None) -> list[dict] | None:
+    """Read terminal and still-open Spark sessions overlapping the report day."""
+    if table is None:
+        table = get_table("containers")
+    params = {
+        "ConsistentRead": True,
+        "ProjectionExpression": "sessionId, startedAt, endedAt",
+        "FilterExpression": (
+            "begins_with(owner_id, :prefix) AND (attribute_not_exists(startedAt) OR startedAt < :end)"
+            " AND (attribute_not_exists(endedAt) OR endedAt >= :start)"
+        ),
+        "ExpressionAttributeValues": {":prefix": _VOICE_ROW_PREFIX, ":start": start, ":end": end},
+    }
+    rows = []
+    for _ in range(_VOICE_SCAN_PAGE_CAP):
+        page = await run_in_thread(table.scan, **params)
+        rows.extend(page["Items"])
+        if not (cursor := page.get("LastEvaluatedKey")):
+            return rows
+        params["ExclusiveStartKey"] = cursor
+    return None
+
+
+def _voice_coverage(sessions, events, start, end):
+    if sessions is None or events is None:
+        return False
+
+    expected = set()
+    for row in sessions:
+        opened, closed, sid = row.get("startedAt"), row.get("endedAt"), row.get("sessionId")
+        # A row still open at observation time could have billed seconds in the report day.
+        if opened is None or closed is None or not sid or opened > closed:
+            return False
+        if opened < end and closed >= start:
+            expected.add(str(uuid5(NS, f"voice_session_ended:{sid}")))
+
+    received = [
+        event_id
+        for event_id, closed, opened, *_ in events
+        if event_id in expected or closed < end or (opened is not None and opened < end)
+    ]
+    return len(received) == len(expected) and set(received) == expected
+
+
 async def _voice_cost_events(start, end, observed_through):
     # usage is reserved by the producer for final active / standby seconds reported by OpenAI.
     # No provider apportionment is exposed for a single session straddling UTC midnight.
     rows = await posthog_admin.hogql(f"""
-        select toUnixTimestamp(timestamp),
+        select toString(uuid), toUnixTimestamp(timestamp),
           toIntOrNull(toString(properties.session_started_at)),
           toIntOrNull(toString(properties.seconds)),
           toFloatOrNull(toString(properties.cost_usd)),
@@ -232,13 +284,14 @@ async def _voice_cost_events(start, end, observed_through):
         """)
     if rows is None or len(rows) >= _ROW_CAP:
         return None
-    cost, incomplete, uncertain_day = _voice_session_cost(rows, start, end)
-    return cost, incomplete, uncertain_day or observed_through < end + _VOICE_CLOSE_LOOKAHEAD
+    cost, incomplete, uncertain_day = _voice_session_cost((row[1:] for row in rows), start, end)
+    return (cost, incomplete, uncertain_day or observed_through < end + _VOICE_CLOSE_LOOKAHEAD), rows
 
 
 async def _voice_history():
     rows = await posthog_admin.hogql(f"""
-        select distinct_id, sum(toInt(properties.seconds))
+        select distinct_id, sum(toInt(properties.seconds)),
+          sumIf(toInt(properties.seconds), timestamp < toDateTime({_RESET_COVERAGE_CUTOFF}, 'UTC'))
         from events
         where {_PROD} and {_CLERK} and event = 'voice_session_ended'
         group by distinct_id
@@ -246,7 +299,7 @@ async def _voice_history():
         """)
     if rows is None or len(rows) >= _ROW_CAP:
         return None
-    return {uid: int(seconds) for uid, seconds in rows}
+    return {uid: (int(lifetime), int(before_reset)) for uid, lifetime, before_reset in rows}
 
 
 async def _account_history(account_rows):
@@ -308,7 +361,12 @@ def _check(name, compare, *args):
         return _result(name, None, None, "Source data unavailable for comparison")
 
 
-async def run_checks(now: datetime, *, read_account_rows: Callable[[], Awaitable[list[dict]]] | None = None) -> dict:
+async def run_checks(
+    now: datetime,
+    *,
+    read_account_rows: Callable[[], Awaitable[list[dict]]] | None = None,
+    read_voice_sessions: Callable[[int, int], Awaitable[list[dict] | None]] = read_voice_session_rows,
+) -> dict:
     now = now.astimezone(UTC)
     end = int(datetime.combine(now.date(), time.min, UTC).timestamp())
     day = now.date() - timedelta(days=1)
@@ -340,18 +398,25 @@ async def run_checks(now: datetime, *, read_account_rows: Callable[[], Awaitable
         openai = tasks.create_task(_source("OpenAI", _openai_voice_cost(start, end, day)))
         paid = tasks.create_task(posthog("PostHog revenue", _revenue_events, start, end))
         cost = tasks.create_task(posthog("PostHog voice cost", _voice_cost_events, start, end, int(now.timestamp())))
+        sessions = tasks.create_task(_source("DynamoDB voice sessions", read_voice_sessions(start, end)))
         seconds = tasks.create_task(posthog("PostHog voice seconds", _voice_history))
         accounts = tasks.create_task(history(accounts_task))
         dev = tasks.create_task(posthog("PostHog environment", _environment_events, start, end))
 
     _, all_accounts, outside = accounts_task.result() or (None, None, None)
+
+    def compare_voice():
+        voice_pricing, voice_events = cost.result() or (None, None)
+        coverage = _voice_coverage(sessions.result(), voice_events, start, end)
+        return voice_cost(voice_pricing, openai.result(), coverage)
+
     return {
         "day": day,
         "ran_at": now.isoformat(),
         "checks": [
             _check(_PAYING, paying_people, all_accounts, stripe.result()),
             _check(_REVENUE, revenue, stripe.result(), paid.result(), start, end),
-            _check(_COST, voice_cost, cost.result(), openai.result()),
+            _check(_COST, compare_voice),
             _check(_SECONDS, voice_seconds, all_accounts, seconds.result()),
             _check(_ACCOUNTS, outside_accounts, outside, accounts.result()),
             _check(_DEV, dev_events, dev.result()),

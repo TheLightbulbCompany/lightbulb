@@ -19,29 +19,11 @@ const DATA: SparkData = {
       w4: null,
     },
   ],
-  success: {
-    by_provider: [{ key: "claude", success: { k: 3, n: 4 } }],
-    failed_reasons: [{ key: "auth", count: 5 }],
-    problem_kinds: [{ key: "crash", count: 1 }],
-  },
   brain_unavailable_installs_24h: 2,
-  funnel: [{ step: "first launch", k: 4, n: 4 }],
   truncated: false,
-  channels: [{ channel: "referral", activated_24h: { k: 1, n: 2 } }],
   people: [
     { installed: "2026-11-22", platform: "mac", version: "1.0", provider: "claude", channel: "referral", furthest: "first task", last_task: null, email: "a@b.co" },
   ],
-  time_to_first_task: [
-    { bucket: "lt5m", k: 1, n: 4 },
-    { bucket: "never", k: 3, n: 4 },
-  ],
-  heard_from: [{ choice: "youtube", installs: 2, activated_24h: { k: 1, n: 2 } }],
-  setup: {
-    steps: [{ step: "brain", shown: 10, completed: { k: 6, n: 10 }, skipped: { k: 1, n: 10 } }],
-    signin_failures: [{ key: "timeout", count: 3 }],
-    permissions: [{ permission: "microphone", prompted: 8, denied: { k: 2, n: 8 } }],
-    unfinished: { k: 3, n: 12 },
-  },
   signals: {
     stopped: { k: 3, n: 12, how: [{ key: "pressed", count: 2 }, { key: "said", count: 1 }, { key: "other", count: 0 }] },
     automations: { runs: 10, ok: { k: 8, n: 10 }, with_brain: { k: 7, n: 10 }, people_30d: 3 },
@@ -67,9 +49,6 @@ const DATA: SparkData = {
 
 const EMPTY: SparkData = {
   ...DATA,
-  heard_from: null,
-  setup: null,
-  time_to_first_task: [],
   signals: { stopped: null, automations: null, features: null, crash: null, versions: null, updates: null },
   invites: null,
 };

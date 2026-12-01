@@ -12,20 +12,22 @@ LATER = "2026-11-29T08:00:00+00:00"
 def test_reinstalls_and_unlinked_launches_are_distinct_and_only_first_payment_counts():
     launch = int(datetime.fromisoformat(LAUNCH).timestamp())
     later = int(datetime.fromisoformat(LATER).timestamp())
+    install_a = "00000000-0000-4000-8000-000000000001"
+    install_b = "00000000-0000-4000-8000-000000000002"
     installs = [
-        ["a", LAUNCH, None, None, LATER, "anon_a"],
-        ["b", LATER, None, None, None, "anon_b"],
+        [install_a, LAUNCH, None, None, LATER, "anon_a"],
+        [install_b, LATER, None, None, None, "anon_b"],
         ["c", LAUNCH, LATER, LATER, None, "anon_c"],
     ]
     channels = [
         ["user_a", "touch", None, '{"at":"2026-11-27T08:00:00Z","utm_source":"search"}'],
         ["user_b", "campaign", "2026-11-30T08:00:00Z", "too_late"],
-        ["b", "heard", "2026-11-30T08:00:00Z", "skipped"],
+        [install_b, "heard", "2026-11-30T08:00:00Z", "skipped"],
         ["c", "heard", LATER, "reddit"],
     ]
     accounts = [
-        {"user_id": "user_a", "os_install_ids": {"a"}, "os_trial_started_at": launch + 1},
-        {"user_id": "user_b", "os_install_ids": {"b"}},
+        {"user_id": "user_a", "os_install_ids": {install_a}, "os_trial_started_at": launch + 1},
+        {"user_id": "user_b", "os_install_ids": {install_b}},
     ]
     payments = [{"user_id": "user_a", "paid_at": later - 1}]
     voices = [["user_a", LATER], ["user_b", LATER]]
@@ -101,3 +103,21 @@ def test_historical_utm_requires_a_preceding_landing_and_respects_timestamped_fi
         "first touch": 1,
         "unknown": 3,
     }
+
+
+def test_current_account_link_does_not_establish_sign_in_by_cutoff():
+    iid = "00000000-0000-4000-8000-000000000001"
+    account = {"user_id": "user_a", "os_install_ids": [iid, iid]}
+    result = spark_growth.derive(
+        None,
+        [[iid, LAUNCH, None, None, None, "anon"]],
+        CUTOFF,
+        7,
+        accounts=[account],
+        payments=[{"user_id": "user_a", "paid_at": int(CUTOFF.timestamp()) + 1}],
+        voice=[["user_a", "2026-12-02T00:00:00Z"]],
+    )
+
+    assert result["steps"][3]["label"] == "Currently linked to an account"
+    assert result["steps"][3]["n"] == 1
+    assert result["steps"][5]["n"] == result["steps"][7]["n"] == 0

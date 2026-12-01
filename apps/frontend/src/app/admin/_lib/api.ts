@@ -179,28 +179,11 @@ export interface SparkData {
     /** null = too early. */
     w4: Kn | null;
   }[];
-  success: {
-    by_provider: { key: string; success: Kn }[];
-    failed_reasons: { key: string; count: number }[];
-    problem_kinds: { key: string; count: number }[];
-  };
   brain_unavailable_installs_24h: number;
-  funnel: { step: string; k: number; n: number }[];
   /** installs query hit its row cap; older installs are missing. */
   truncated: boolean;
-  channels: { channel: string; activated_24h: Kn }[];
   people: SparkPerson[];
   money?: MoneyData;
-  time_to_first_task: { bucket: string; k: number; n: number }[];
-  /** null = nobody has answered "how did you hear" yet. */
-  heard_from: { choice: string; installs: number; activated_24h: Kn }[] | null;
-  /** null = no onboarding_step seen yet. */
-  setup: {
-    steps: { step: string; shown: number; completed: Kn; skipped: Kn }[];
-    signin_failures: SparkCount[];
-    permissions: { permission: string; prompted: number; denied: Kn }[];
-    unfinished: Kn | null;
-  } | null;
   /** Last 30 days. Each part is null until its events were seen. */
   signals: {
     /** k = task_stopped, n = human task_started; how = the split by pressed / said / other. */

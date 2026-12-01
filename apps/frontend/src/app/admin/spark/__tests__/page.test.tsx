@@ -112,6 +112,7 @@ describe("spark page", () => {
           through: "2026-11-30T14:00:00+00:00",
           steps: [
             { label: "Website visitors", n: null, of_prev: null },
+            { label: "Currently linked to an account", n: 2, of_prev: { k: 2, n: 5 } },
             { label: "First conversation", n: 4, of_prev: { k: 1, n: 2 } },
           ],
           channels: [{ channel: "referral", installs: 4 }],
@@ -123,6 +124,9 @@ describe("spark page", () => {
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "growth", days: "30" }) }));
     expect(screen.getByText(/Last 30 days through 2026-11-30 14:00 UTC/)).toBeTruthy();
     expect(screen.getByRole("row", { name: /Website visitors Unavailable/ })).toBeTruthy();
+    expect(screen.getByRole("row", { name: /Currently linked to an account 2/ })).toBeTruthy();
+    expect(screen.getByText(/an install may have been linked after the cutoff/)).toBeTruthy();
+    expect(screen.getByText(/Historical sign-in conversion is unavailable/)).toBeTruthy();
     expect(screen.getByRole("row", { name: /First conversation 4 1 \/ 2/ })).toBeTruthy();
     expect(screen.getByRole("row", { name: /referral 4/ })).toBeTruthy();
   });

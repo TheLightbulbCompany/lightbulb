@@ -19,7 +19,7 @@ export function Growth({ data, days }: { data?: GrowthData; days: number }) {
         {data ? (
           <>
             <p className="mb-3 text-sm text-muted-foreground">
-              Last {days} days through {data.through.slice(0, 16).replace("T", " ")} UTC
+              Event window · Last {days} days through {data.through.slice(0, 16).replace("T", " ")} UTC
             </p>
             <Table
               head={["Step", "Reached", "Overlap with prior step"]}
@@ -30,9 +30,10 @@ export function Growth({ data, days }: { data?: GrowthData; days: number }) {
             <p className="mt-3 text-xs text-muted-foreground">
               Web counts cover Home and /os. Download clicks cannot be reliably linked to installs.
               Each released install counts separately. Overlap measures shared reach regardless of step order.
-              Sign-in uses account links from a scan started at or after the reporting cutoff.
-              Voice sessions, trial starts, and first paid Spark invoices
-              count toward linked installs launched by the time of the event.
+              Account links reflect a scan started at or after the reporting cutoff. The links have no timestamps,
+              so an install may have been linked after the cutoff. Historical sign-in conversion is unavailable.
+              Voice sessions, trial starts, and first paid Spark invoices are dated events attributed using current
+              links to installs that had launched by the event.
             </p>
           </>
         ) : (

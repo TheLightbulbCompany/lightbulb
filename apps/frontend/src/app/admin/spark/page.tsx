@@ -138,7 +138,7 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
         <Usage
           activity={off.includes("usage") ? null : data.usage ?? null}
           features={off.includes("signals") ? undefined : data.signals.features}
-          providers={env.errors.some(({ domain }) => domain === "posthog:success_provider") ? undefined : data.success.by_provider}
+          quality={off.includes("quality") ? undefined : data.quality}
         />
       ) : null}
     </div>

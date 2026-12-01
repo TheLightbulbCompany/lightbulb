@@ -5,6 +5,7 @@ from bisect import bisect_left
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
+from core.services.ops import spark_accounts
 from core.services.ops.growth import _parse_ts
 
 LOOKBACK_DAYS = 91
@@ -13,7 +14,7 @@ _LABELS = (
     "Website visitors",
     "Download clickers",
     "Installs",
-    "Signed in",
+    "Currently linked to an account",
     "Setup done",
     "First conversation",
     "Trial started",
@@ -166,15 +167,6 @@ def _channel(account_sources, answers, launch: datetime, cutoff: datetime) -> st
     )
 
 
-def _install_accounts(accounts: list[dict] | None) -> dict:
-    owners = defaultdict(list)
-    for account in accounts or ():
-        for iid in account.get("os_install_ids") or ():
-            owners[iid].append(account)
-    # DynamoDB records current links, without a timestamp or a unique-owner constraint.
-    return {iid: rows[0] for iid, rows in owners.items() if len(rows) == 1}
-
-
 def _epoch(value) -> datetime | None:
     return datetime.fromtimestamp(int(value), timezone.utc) if value is not None else None
 
@@ -212,7 +204,7 @@ def derive(
             if start <= _parse_ts(stamp) <= cutoff:
                 reached[0 if action == "visit" else 1].add(person)
 
-    owners = _install_accounts(accounts)
+    owners = spark_accounts.install_owners(accounts or [])
     first_paid = {row["user_id"]: _epoch(row["paid_at"]) for row in payments or ()}
     voice_by_user = defaultdict(list)
     for uid, stamp in voice or ():

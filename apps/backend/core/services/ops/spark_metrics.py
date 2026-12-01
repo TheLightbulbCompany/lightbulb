@@ -50,11 +50,7 @@ PARALLEL, QUERY_TIMEOUT_S, BUDGET_S = 3, 15.0, 25.0
 INSTALL_CAP = 5000
 CONVERSATION_CAP = 50_000
 VOICE_COST_CAP = 50_000
-TRIAL_DAYS, TRIAL_MINUTES = 7, 120  # the trial: ends at whichever comes first (PR #5442 sends `days` on trial_started)
-TRIAL_WINDOW_DAYS = 60
-BUCKETS = (("lt5m", 5), ("lt30m", 30), ("lt2h", 120), ("lt24h", 1440))  # minutes: launch -> first human task
-STEP_ORDER = ("sign_in", "brain", "permissions", "say_hi")
-D7_LABEL = "activated d7 (installs 7d+ old)"
+INVITE_WINDOW_DAYS = 60
 STEPS = ("signin", "brain", "permission", "onboarding", "first task", "activated d7", "subscribed")
 
 # Failed query -> the top-level payload keys built from it (see derive).
@@ -62,9 +58,8 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "conversations": ("overview", "usage"),
     "doers_weekly": ("wad",),
     "doers_7d": ("wad",),
-    "installs": ("cohorts", "funnel", "channels", "people", "time_to_first_task", "heard_from", "truncated"),
-    "success_provider": ("success",),
-    "problems": ("success", "brain_unavailable_installs_24h"),
+    "installs": ("cohorts", "people", "truncated"),
+    "problems": ("brain_unavailable_installs_24h",),
     "quality": ("quality",),
     "growth_web": (),  # Growth reports availability per step.
     "growth_installs": (),
@@ -73,10 +68,7 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "voice_monthly": ("money",),
     "voice_cost": (),  # Money exposes availability for each source separately.
     "subs": ("money",),
-    "setup_steps": ("setup",),
-    "tasks_unfinished": ("setup",),
     "signals": ("signals",),
-    "trials": ("trials",),
     "invites": ("invites",),
 }
 
@@ -147,7 +139,6 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
     human = _human()
     plat = "coalesce(nullIf(toString(properties.platform), ''), 'unknown')"
     ver = "coalesce(nullIf(toString(properties.app_version), ''), 'unknown')"
-    tasks = "event in ('task_completed', 'task_failed')"
     h = _human("e.")
     after = "e.timestamp >= l.launch"
     e_day = "toDate(toTimeZone(e.timestamp, 'UTC'))"
@@ -167,14 +158,13 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
               where {human} and {wa} and timestamp >= now() - interval 14 day
               group by person_id, period having uniq({_UTC_DAY}) >= 2)
             group by period limit 10""",
-        # One row per install-person (launch in the last 84d), newest first. Funnel, cohorts, channels and
+        # One row per install-person (launch in the last 84d), newest first. Cohorts and
         # the people table are all derived from it in Python. Every event counts only at/after the person's
         # launch (`after`). Columns: launch, platform, first app_version, brain provider (latest), channel,
         # email, then: has_account (signed in = the person owns a Clerk id, whatever the event order), counts: brain_chosen, accessibility permission, onboarding, human tasks,
         # human tasks within 24h of launch (activated_24h), distinct UTC days with a human task within 7d of
         # launch (activated_d7 = >= 2), human tasks on days 22-28 after launch (week 4), spark subscription,
-        # the last human-task UTC day, the first human task after launch (valid only when human tasks > 0),
-        # onboarding_step permissions completed (either platform), and spark_heard_from.
+        # the last human-task UTC day, and onboarding_step permissions completed (either platform).
         "installs": f"""
             select l.launch, l.platform, l.version,
               argMaxIf(toString(e.properties.provider), e.timestamp, e.event = 'brain_chosen' and {after}),
@@ -189,10 +179,8 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
               countIf({h} and e.timestamp >= l.launch + interval 22 day and e.timestamp < l.launch + interval 29 day),
               countIf(e.event = 'subscription_started' and toString(e.properties.product) = 'spark' and {after}),
               toString(maxIf({e_day}, {h} and {after})),
-              minIf(e.timestamp, {h} and {after}),
               countIf(e.event = 'onboarding_step' and toString(e.properties.step) = 'permissions'
-                      and toString(e.properties.action) = 'completed' and {after}),
-              p.heard
+                      and toString(e.properties.action) = 'completed' and {after})
             from (select person_id, min(timestamp) as launch,
                     argMin({plat}, timestamp) as platform, argMin({ver}, timestamp) as version,
                     if({_account_filter()}, 1, 0) as has_account
@@ -200,8 +188,7 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
                   group by person_id having launch >= now() - interval {INSTALL_DAYS} day) as l
             left join (select id, toString(properties.email) as email,
                          coalesce(nullIf(toString(properties.spark_channel), ''),
-                                  nullIf(toString(properties.$initial_utm_source), ''), 'unknown') as channel,
-                         coalesce(nullIf(toString(properties.spark_heard_from), ''), 'not answered') as heard
+                                  nullIf(toString(properties.$initial_utm_source), ''), 'unknown') as channel
                        from persons) as p on p.id = l.person_id
             left join (select person_id, event, timestamp, properties from events
                        where event in ('brain_chosen', 'permission_granted', 'onboarding_completed',
@@ -209,25 +196,16 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
                          and {w} and timestamp >= now() - interval 90 day
                          and (event not in ('task_completed', 'subscription_started') or {_account_filter()})) as e
               on l.person_id = e.person_id
-            group by l.person_id, l.launch, l.platform, l.version, l.has_account, p.channel, p.email, p.heard
+            group by l.person_id, l.launch, l.platform, l.version, l.has_account, p.channel, p.email
             order by l.launch desc limit {INSTALL_CAP}""",
-        # Legacy Usage brain breakdown over 30 days, keyed by the latest brain choice.
-        "success_provider": f"""
-            select coalesce(nullIf(p.provider, ''), 'unknown') as k, countIf({_human("t.")}), countIf(t.event = 'task_failed')
-            from (select person_id, event, properties from events where {tasks} and {wa}
-                  and timestamp >= now() - interval 30 day) as t
-            left join (select person_id, argMax(toString(properties.provider), timestamp) as provider from events
-                       where event = 'brain_chosen' and {wa} and timestamp >= now() - interval 180 day
-                       group by person_id) as p on t.person_id = p.person_id
-            group by k limit 50""",
         "quality": spark_quality.query(w, _account_filter()),
-        # Last 7d: task_failed by reason and problem_raised by kind, with the distinct installs
-        # (properties.install_id) that raised each in the last 24h (brain.unavailable -> headline).
+        # Distinct installs reporting brain.unavailable in the last 24 hours.
         "problems": f"""
-            select event, coalesce(nullIf(toString(if(event = 'task_failed', properties.reason, properties.kind)), ''), 'unknown') as k,
-              count(), uniqIf(toString(properties.install_id), timestamp >= now() - interval 24 hour)
-            from events where event in ('task_failed', 'problem_raised') and {wa} and timestamp >= now() - interval 7 day
-            group by event, k order by count() desc limit 200""",
+            select uniq(toString(properties.install_id))
+            from events where event = 'problem_raised' and toString(properties.kind) = 'brain.unavailable'
+              and toString(properties.install_id) != ''
+              and {wa} and timestamp >= now() - interval 24 hour and timestamp <= now()
+            limit 1""",
         # The app event bridge release-gates typed starts. Server voice ends have an optional app_version and
         # are emitted once per session. A signed_out close is personless because the account is being deleted.
         # The 400d scan supports first-conversation metrics while it covers the full history of these events.
@@ -288,28 +266,6 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
               and toString(properties.product) = 'spark'
               and {wa} and timestamp >= now() - interval 12 month
             order by timestamp limit 50000""",
-        # Setup, last 30d: distinct persons by event, key (step / reason / permission) and action.
-        "setup_steps": f"""
-            select event,
-              coalesce(nullIf(toString(multiIf(event = 'onboarding_step', properties.step,
-                event = 'brain_signin_failed', properties.reason, properties.permission)), ''), 'unknown') as k,
-              if(event = 'onboarding_step', coalesce(toString(properties.action), ''), '') as a, uniq(person_id)
-            from events
-            where event in ('onboarding_step', 'brain_signin_failed', 'permission_prompted', 'permission_denied')
-              and {wa} and timestamp >= now() - interval 30 day
-            group by event, k, a limit 200""",
-        # Last 30d, tasks started (not automation) >= 30 min ago: n; those with no task_completed/task_failed
-        # or task_stopped carrying the same task_id: k. One row: (k, n).
-        "tasks_unfinished": f"""
-            select countIf(fin = 0), count() from (
-              select toString(properties.task_id) as tid,
-                countIf(event = 'task_started' and coalesce(toString(properties.source), '') != 'automation') as st,
-                minIf(timestamp, event = 'task_started') as first_start,
-                countIf(event in ('task_completed', 'task_failed', 'task_stopped')) as fin
-              from events
-              where event in ('task_started', 'task_completed', 'task_failed', 'task_stopped')
-                and {wa} and timestamp >= now() - interval 30 day and toString(properties.task_id) != ''
-              group by tid having st > 0 and first_start < now() - interval 30 minute) limit 1""",
         # Last 30d, one row per (event, key): event, key, count, distinct persons, persons in the last 7d, persons
         # with full access (voice only). Key: task_stopped.how, automation_fired '<ok>/<brain>', feature_used.feature,
         # voice_session_ended.kind, app_opened/update_installed version, else '-'. task_started = human tasks (n of
@@ -341,33 +297,6 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
               and (event != 'task_started' or coalesce(toString(properties.source), '') != 'automation')
               and toString(properties.product) = 'spark' and {wa} and timestamp >= now() - interval 30 day
             group by event, k limit 500""",
-        # Trials: one row per person whose `trial_started` (server, once, at the first conversation) is in the last
-        # 60d, newest first. Columns: person, email, trial start, days given, account_created (1970 = not seen),
-        # voice seconds inside [start, start + days], latest subscription_updated.status_to ('' = none),
-        # trial_ended.by ('' = none; server, once, when the end is first enforced), upgrade_clicked after the
-        # start, subscription_started after the start.
-        "trials": f"""
-            select t.person_id, coalesce(p.email, ''), t.started, t.days,
-              minIf(e.timestamp, e.event = 'account_created'),
-              sumIf(toInt(e.properties.seconds), e.event = 'voice_session_ended'
-                    and e.timestamp >= t.started and e.timestamp < t.started + toIntervalDay(t.days)),
-              argMaxIf(toString(e.properties.status_to), e.timestamp, e.event = 'subscription_updated'),
-              argMaxIf(toString(e.properties.by), e.timestamp, e.event = 'trial_ended' and e.timestamp >= t.started),
-              countIf(e.event = 'upgrade_clicked' and e.timestamp >= t.started),
-              countIf(e.event = 'subscription_started' and e.timestamp >= t.started)
-            from (select person_id, min(timestamp) as started,
-                    max(coalesce(toInt(properties.days), {TRIAL_DAYS})) as days
-                  from events where event = 'trial_started' and toString(properties.product) = 'spark' and {wa}
-                    and timestamp >= now() - interval {TRIAL_WINDOW_DAYS} day
-                  group by person_id) as t
-            left join (select person_id, event, timestamp, properties from events
-                       where event in ('account_created', 'voice_session_ended', 'subscription_updated',
-                                       'trial_ended', 'upgrade_clicked', 'subscription_started')
-                         and (event = 'upgrade_clicked' or toString(properties.product) = 'spark') and {w}
-                         and timestamp >= now() - interval 12 month) as e on e.person_id = t.person_id
-            left join (select id, toString(properties.email) as email from persons) as p on p.id = t.person_id
-            group by t.person_id, p.email, t.started, t.days
-            order by t.started desc limit {INSTALL_CAP}""",
         # Invites, last 60d, rows (kind, referrer user id, referrer email, a, b, c). Kinds: referral_link_copied
         # (a = copies; one row per referrer) and referral_applied (a = days given, to the referrer or the friend: `to` is not
         # "capped", older events have no `to` and count; one row per referrer, the event
@@ -378,7 +307,7 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
               toInt64(if(e.event = 'referral_applied', countIf(e.given_to != 'capped'), count())), toInt64(0), toInt64(0)
             from (select person_id, event, coalesce(toString(properties.to), '') as given_to from events
                   where event in ('referral_link_copied', 'referral_applied')
-                  and {wa} and timestamp >= now() - interval {TRIAL_WINDOW_DAYS} day) as e
+                  and {wa} and timestamp >= now() - interval {INVITE_WINDOW_DAYS} day) as e
             join (select person_id, distinct_id from person_distinct_ids where startsWith(distinct_id, 'user_')) as d
               on d.person_id = e.person_id
             left join (select id, toString(properties.email) as email from persons) as p on p.id = e.person_id
@@ -389,7 +318,7 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
             from (select x.person_id as person_id, x.acct as acct, q.ref as ref
                   from (select person_id, if({_account_filter()}, 1, 0) as acct from events
                         where event = 'referred_by_applied' and {w}
-                          and timestamp >= now() - interval {TRIAL_WINDOW_DAYS} day group by person_id) as x
+                          and timestamp >= now() - interval {INVITE_WINDOW_DAYS} day group by person_id) as x
                   left join (select id, toString(properties.spark_referrer) as ref from persons) as q
                     on q.id = x.person_id) as f
             left join (select person_id, event, timestamp, properties from events
@@ -490,100 +419,6 @@ def _money(rows: dict[str, list], now: datetime) -> dict:
 
 def _kn(k: int, n: int) -> dict:
     return {"k": k, "n": n}
-
-
-def _setup(rows: dict[str, list]) -> dict | None:
-    """Onboarding losses, sign-in failures, permission denials (distinct persons, 30d), tasks never finished.
-    None = no onboarding_step ever seen (the app that sends them is not out yet)."""
-    seen = {(e, str(k), a): int(n) for e, k, a, n in rows["setup_steps"]}
-    if not any(e == "onboarding_step" for e, _, _ in seen):
-        return None
-    step = lambda s, a: seen.get(("onboarding_step", s, a), 0)  # noqa: E731
-    stuck = rows["tasks_unfinished"][0] if rows["tasks_unfinished"] else (0, 0)
-    return {
-        "steps": [
-            {
-                "step": s,
-                "shown": step(s, "shown"),
-                "completed": _kn(step(s, "completed"), step(s, "shown")),
-                "skipped": _kn(step(s, "skipped"), step(s, "shown")),
-            }
-            for s in STEP_ORDER
-        ],
-        "signin_failures": [
-            {"key": k, "count": n}
-            for (e, k, _), n in sorted(seen.items(), key=lambda x: -x[1])
-            if e == "brain_signin_failed"
-        ],
-        "permissions": [
-            {"permission": p, "prompted": n, "denied": _kn(seen.get(("permission_denied", p, ""), 0), n)}
-            for (e, p, _), n in sorted(seen.items())
-            if e == "permission_prompted"
-        ],
-        "unfinished": _kn(int(stuck[0]), int(stuck[1])) if int(stuck[1]) else None,
-    }
-
-
-def _median_p90(xs: list[float]) -> dict | None:
-    xs = sorted(xs)
-    return (
-        {"median": round(statistics.median(xs), 1), "p90": round(xs[math.ceil(0.9 * len(xs)) - 1], 1)} if xs else None
-    )
-
-
-def _trials(rows: list, now: datetime) -> dict | None:
-    """People whose trial started in the last 60 days. Status, first match: paying (latest subscription status
-    active), ended by minutes / days from the server's `trial_ended.by`, else inferred (>= TRIAL_MINUTES of voice inside
-    the window, or the window is over), else running. `inferred` marks a status that has no `trial_ended`.
-    The paywall funnel counts, of everyone who started: trial_ended, upgrade_clicked, subscribed (all after the start).
-    None = no trial_started seen yet."""
-    if not rows:
-        return None
-    people, mins, to_first, counts, paywall = [], [], [], Counter(), [0, 0, 0]
-    for _, email, started, days, created, secs, sub_status, by, clicks, subs in rows:
-        start, used = _parse_ts(started), float(secs or 0) / 60
-        inferred = by not in ("minutes", "days")
-        if sub_status == "active":
-            status = "paying"
-        elif not inferred:
-            status = f"ended-{by}"
-        elif used >= TRIAL_MINUTES:
-            status = "ended-minutes"
-        elif now >= start + timedelta(days=int(days)):
-            status = "ended-days"
-        else:
-            status = "trial"
-        counts[status] += 1
-        paywall[0] += not inferred
-        paywall[1] += int(clicks) > 0
-        paywall[2] += int(subs) > 0 or sub_status == "active"
-        mins.append(used)
-        made = _parse_ts(created)
-        if made and made.year > 2000 and made <= start:
-            to_first.append((start - made).total_seconds() / 3600)
-        if len(people) < 100:
-            people.append(
-                {
-                    "email": email or None,
-                    "started": start.date().isoformat(),
-                    "minutes": round(used, 1),
-                    "status": status,
-                    "inferred": inferred and status.startswith("ended"),
-                }
-            )
-    n = len(rows)
-    return {
-        "started": n,
-        "running": counts["trial"],
-        "ended_minutes": counts["ended-minutes"],
-        "ended_days": counts["ended-days"],
-        "subscribed": _kn(counts["paying"], n),
-        "paywall": {"saw": _kn(paywall[0], n), "clicked": _kn(paywall[1], n), "subscribed": _kn(paywall[2], n)},
-        "minutes": _median_p90(mins),
-        "hours_to_first_conversation": round(statistics.median(to_first), 1) if to_first else None,
-        "people": people,
-        "truncated": n >= INSTALL_CAP,  # the query's row cap: the oldest trials are missing from every figure
-    }
 
 
 def _invites(rows: list) -> dict | None:
@@ -728,17 +563,13 @@ def derive(
     per7 = {p: int(n) for p, n in rows["doers_7d"]}
     doers = {wk_of(w): int(n) for w, n in rows["doers_weekly"]}
 
-    people, cohorts, channels, heard = [], {}, {}, {}
-    ttft = [0] * (len(BUCKETS) + 2)  # buckets, later, never
-    ttft_n = 0
-    funnel = [0] * (len(STEPS) + 1)  # [launches, then STEPS]
-    d7_base = 0  # installs 7d+ old (30d window): the denominator of the d7 step
+    people, cohorts = [], {}
     for r in rows["installs"]:
         launch = _parse_ts(r[0])
         platform, version, provider, channel, email = r[1], r[2], r[3] or "unknown", r[4], r[5]
         signin, brain, perm, onb, tasks, act24, d7days, w4, sub = (int(x) for x in r[6:15])
         last_task = str(r[15])[:10] if tasks else None
-        first_task, perm_step, hf = r[16], int(r[17]), r[18] or "not answered"
+        perm_step = int(r[16])
         # Windows has nothing to grant: it reached the permissions step once it reached the brain step.
         perm = perm > 0 or perm_step > 0 or (platform == "windows" and brain > 0)
         age = now - launch
@@ -746,20 +577,6 @@ def derive(
         d7 = d7_old and d7days >= 2
         reached = [signin, brain, perm, onb, tasks, d7, sub]
         reached = [bool(x) for x in reached]
-        if age <= timedelta(days=30):
-            if settled:
-                ttft_n += 1
-                mins = (_parse_ts(first_task) - launch).total_seconds() / 60 if tasks else None
-                ttft[
-                    next(
-                        (i for i, (_, m) in enumerate(BUCKETS) if mins is not None and mins < m),
-                        len(BUCKETS) + (mins is None),
-                    )
-                ] += 1
-            funnel[0] += 1
-            d7_base += d7_old
-            for i, ok in enumerate(reached):
-                funnel[i + 1] += ok
         if age <= timedelta(days=60):
             if len(people) < 200:
                 furthest = next((s for s, ok in zip(reversed(STEPS), reversed(reached)) if ok), "first launch")
@@ -775,14 +592,6 @@ def derive(
                         "email": email or None,
                     }
                 )
-            h = heard.setdefault(hf, [0, 0, 0])  # [activated, settled, installs]
-            h[2] += 1
-            if settled:
-                c = channels.setdefault(channel, [0, 0])
-                c[0] += act24 > 0
-                c[1] += 1
-                h[0] += act24 > 0
-                h[1] += 1
         wk = _monday(_utc_date(launch)).isoformat()
         if wk in weeks:
             c = cohorts.setdefault(
@@ -812,12 +621,6 @@ def derive(
             }
         )
 
-    def success(name):
-        return [{"key": str(k), "success": kn(int(d), int(d) + int(f))} for k, d, f in rows[name]]
-
-    def top(event):
-        return [{"key": str(k), "count": int(n)} for e, k, n, _ in rows["problems"] if e == event][:10]
-
     conversations = rows.get("conversations")
     snapshot = activity_as_of or now
     return {
@@ -833,37 +636,11 @@ def derive(
             "weekly": [{"week": w, "partial": w == cur, "doers": doers.get(w, 0)} for w in weeks],
         },
         "cohorts": cohort_rows,
-        "success": {
-            "by_provider": success("success_provider"),
-            "failed_reasons": top("task_failed"),
-            "problem_kinds": top("problem_raised"),
-        },
-        "brain_unavailable_installs_24h": sum(
-            int(i) for e, k, _, i in rows["problems"] if e == "problem_raised" and k == "brain.unavailable"
-        ),
-        "funnel": [
-            {"step": s, "k": k, "n": funnel[0]} if s != "activated d7" else {"step": D7_LABEL, "k": k, "n": d7_base}
-            for s, k in zip(("first launch", *STEPS), funnel)
-        ],
+        "brain_unavailable_installs_24h": int(rows["problems"][0][0]) if rows["problems"] else 0,
         "truncated": len(rows["installs"]) >= INSTALL_CAP,
-        "channels": [
-            {"channel": c, "activated_24h": kn(k, n)} for c, (k, n) in sorted(channels.items(), key=lambda x: -x[1][1])
-        ],
         "people": people,
         "money": _money(rows, now),
-        "time_to_first_task": [
-            {"bucket": b, "k": k, "n": ttft_n} for b, k in zip([*(b for b, _ in BUCKETS), "later", "never"], ttft)
-        ],
-        # None = no install has answered yet (never seen), not a table of zeros.
-        "heard_from": None
-        if set(heard) <= {"not answered"}
-        else [
-            {"choice": c, "installs": i, "activated_24h": kn(a, n)}
-            for c, (a, n, i) in sorted(heard.items(), key=lambda x: -x[1][2])
-        ],
-        "setup": _setup(rows),
         "signals": _signals(rows["signals"]),
-        "trials": _trials(rows["trials"], now),
         "invites": _invites(rows["invites"]),
     }
 

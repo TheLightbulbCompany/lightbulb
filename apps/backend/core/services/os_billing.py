@@ -415,8 +415,11 @@ async def _record_refunds(event: dict) -> None:
     for refund in refunds:
         if refund["status"] != "succeeded" or refund["currency"] != "usd" or refund["created"] > event["created"]:
             continue
+        # A failed consent read must leave this refund eligible for a different Stripe event.
+        if not await spark_store.allowed(user_id):
+            continue
         result = await record_event_or_skip(refund["id"], source="stripe")
-        if result is WebhookDedupResult.RECORDED and await spark_store.allowed(user_id):
+        if result is WebhookDedupResult.RECORDED:
             spark_events.server_event(
                 user_id,
                 "refund_issued",

@@ -221,9 +221,9 @@ async def test_partial_refunds_emit_each_stripe_refund_once_out_of_order(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opted_out", [False, True])
-async def test_refund_update_records_settled_pending_refund_once(billing_users, async_client, monkeypatch, opted_out):
-    billing_users.put_item(Item={"user_id": "user_test", "os_analytics_off": opted_out})
+@pytest.mark.parametrize("consent", ["on", "off", "transient_error"])
+async def test_refund_update_records_settled_pending_refund_once(billing_users, async_client, monkeypatch, consent):
+    billing_users.put_item(Item={"user_id": "user_test", "os_analytics_off": consent == "off"})
     charge = {"id": "ch_spark", "invoice": "in_spark"}
     refund = {"id": "re_pending", "currency": "usd", "amount": 525, "created": 1796000000, "charge": charge["id"]}
     pending = refund | {"status": "pending"}
@@ -255,12 +255,16 @@ async def test_refund_update_records_settled_pending_refund_once(billing_users, 
     await deliver("evt_refund_pending", "refund.updated", pending)
     client.capture.assert_not_called()
 
+    if consent == "transient_error":
+        monkeypatch.setattr(
+            "core.observability.spark_store.get_table",
+            Mock(side_effect=[RuntimeError("temporary DynamoDB read failure"), billing_users]),
+        )
     await deliver("evt_refund_settled", "refund.updated", settled)
-    expected_captures = 0 if opted_out else 1
-    assert client.capture.call_count == expected_captures
-    if not opted_out:
-        person, name, props = client.capture.call_args.args
-        assert (person, name, props["amount_usd"]) == ("user_test", "refund_issued", 5.25)
+    assert client.capture.call_count == (1 if consent == "on" else 0)
 
     await deliver("evt_charge_settled", "charge.refunded", charge)
-    assert client.capture.call_count == expected_captures
+    assert client.capture.call_count == (0 if consent == "off" else 1)
+    if consent != "off":
+        person, name, props = client.capture.call_args.args
+        assert (person, name, props["amount_usd"]) == ("user_test", "refund_issued", 5.25)

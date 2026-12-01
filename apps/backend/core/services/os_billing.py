@@ -18,7 +18,7 @@ from botocore.exceptions import ClientError
 
 from core.config import settings
 from core.dynamodb import get_table, run_in_thread
-from core.observability import spark_events
+from core.observability import spark_events, spark_store
 from core.observability.metrics import put_metric
 from core.repositories import user_repo
 from core.services.service_token import _signing_key
@@ -180,7 +180,10 @@ async def _customer(user_id: str, row: dict) -> str:
         return row["os_stripe_customer_id"]
     kwargs = {"email": row["email"]} if row.get("email") else {}
     customer = await run_in_thread(
-        stripe.Customer.create, metadata={"user_id": user_id}, api_key=settings.STRIPE_SECRET_KEY, **kwargs
+        stripe.Customer.create,
+        metadata={"user_id": user_id, "posthog_person_distinct_id": user_id},
+        api_key=settings.STRIPE_SECRET_KEY,
+        **kwargs,
     )
     try:
         await run_in_thread(
@@ -311,11 +314,155 @@ def _next_charge(sub) -> int | None:
     return items[0].get("current_period_end") if items else None
 
 
+def _spark_user(metadata: dict) -> str | None:
+    user_id = metadata.get("user_id")
+    if metadata.get("product") == "spark" and isinstance(user_id, str) and user_id.startswith("user_"):
+        return user_id
+    return None
+
+
+def _invoice_line_user(invoice: dict) -> str | None:
+    lines = invoice.get("lines") or {}
+    if lines.get("has_more"):
+        return None
+    users = set()
+    for line in lines.get("data") or []:
+        metadata = line.get("metadata") or {}
+        user_id = _spark_user(metadata)
+        if user_id is None:
+            return None
+        users.add(user_id)
+    return users.pop() if len(users) == 1 else None
+
+
+def _invoice_identity(invoice: dict) -> tuple[str | None, str | None, str | None]:
+    """Return the snapshot user, subscription to look up, and eligible line fallback."""
+    details = (invoice.get("parent") or {}).get("subscription_details") or invoice.get("subscription_details") or {}
+    subscription = details.get("subscription") or invoice.get("subscription")
+    metadata = details.get("metadata") or {}
+    if isinstance(subscription, dict):
+        metadata = metadata or subscription.get("metadata") or {}
+        subscription = subscription.get("id")
+    if metadata.get("product") and metadata["product"] != "spark":
+        return None, None, None
+    if user_id := _spark_user(metadata):
+        return user_id, None, None
+    line_user = _invoice_line_user(invoice) if not metadata.get("user_id") else None
+    return None, subscription, line_user
+
+
+async def _invoice_user(invoice: dict) -> str | None:
+    user_id, subscription, line_user = _invoice_identity(invoice)
+    if subscription:
+        sub = await run_in_thread(stripe.Subscription.retrieve, subscription, api_key=settings.STRIPE_SECRET_KEY)
+        metadata = sub.get("metadata") or {}
+        if metadata.get("user_id") or (metadata.get("product") and metadata["product"] != "spark"):
+            return _spark_user(metadata)
+    return user_id or line_user
+
+
 def stripe_handler(event: dict):
-    """The Spark handler for a Spark subscription event, else None (the event goes to the existing handlers)."""
+    """Return the Spark handler for a supported billing event."""
     obj = event["data"]["object"]
-    spark = event["type"].startswith("customer.subscription.") and (obj.get("metadata") or {}).get("product") == "spark"
-    return sync_subscription if spark else None
+    event_type = event["type"]
+    if event_type.startswith("customer.subscription.") and (obj.get("metadata") or {}).get("product") == "spark":
+        return sync_subscription
+    if event_type in ("invoice.paid", "invoice.payment_failed") and any(_invoice_identity(obj)):
+        return record_payment
+    if event_type == "charge.refunded" and (obj.get("invoice") or obj.get("payment_intent")):
+        return record_payment
+    if event_type == "refund.updated" and obj.get("status") == "succeeded" and obj.get("charge"):
+        return record_payment
+    return None
+
+
+async def _charge_invoice(charge: dict) -> dict | None:
+    # Older webhook versions carry Charge.invoice. Clover uses InvoicePayment instead.
+    invoice = charge.get("invoice")
+    if isinstance(invoice, dict):
+        return invoice
+    if not invoice:
+        intent = charge.get("payment_intent")
+        if not intent:
+            return None
+        payments = await run_in_thread(
+            stripe.InvoicePayment.list,
+            payment={"type": "payment_intent", "payment_intent": intent["id"] if isinstance(intent, dict) else intent},
+            status="paid",
+            limit=2,
+            api_key=settings.STRIPE_SECRET_KEY,
+        )
+        # A charge split between invoices has no unambiguous refund attribution.
+        if len(payments.data) != 1 or payments.has_more:
+            return None
+        invoice = payments.data[0]["invoice"]
+    return await run_in_thread(stripe.Invoice.retrieve, invoice, api_key=settings.STRIPE_SECRET_KEY)
+
+
+async def _record_refunds(event: dict) -> None:
+    from core.services.webhook_dedup import WebhookDedupResult, record_event_or_skip
+
+    obj = event["data"]["object"]
+    refund_update = event["type"] == "refund.updated"
+    charge = obj["charge"] if refund_update else obj
+    if isinstance(charge, str):
+        charge = await run_in_thread(stripe.Charge.retrieve, charge, api_key=settings.STRIPE_SECRET_KEY)
+    invoice = await _charge_invoice(charge)
+    user_id = await _invoice_user(invoice) if invoice else None
+    if not user_id:
+        return
+
+    # A pending refund can settle in a later refund.updated event. Both paths dedup by refund ID.
+    if refund_update:
+        refunds = [obj]
+    else:
+        # A charge snapshot covers every partial refund to date. Fetch each refund's own amount.
+        refunds = await run_in_thread(
+            lambda: list(
+                stripe.Refund.list(
+                    charge=charge["id"], limit=100, api_key=settings.STRIPE_SECRET_KEY
+                ).auto_paging_iter()
+            )
+        )
+    for refund in refunds:
+        if refund["status"] != "succeeded" or refund["currency"] != "usd" or refund["created"] > event["created"]:
+            continue
+        # A failed consent read must leave this refund eligible for a different Stripe event.
+        if not await spark_store.allowed(user_id):
+            continue
+        result = await record_event_or_skip(refund["id"], source="stripe")
+        if result is WebhookDedupResult.RECORDED:
+            spark_events.server_event(
+                user_id,
+                "refund_issued",
+                refund["id"],
+                {"amount_usd": refund["amount"] / 100},
+                occurred_at=refund["created"],
+            )
+
+
+async def record_payment(event: dict) -> None:
+    if event["type"] in ("charge.refunded", "refund.updated"):
+        await _record_refunds(event)
+        return
+    invoice = event["data"]["object"]
+    user_id = await _invoice_user(invoice)
+    if not user_id or invoice.get("currency") != "usd" or not await spark_store.allowed(user_id):
+        return
+    if event["type"] == "invoice.payment_failed":
+        amount = invoice.get("amount_remaining", invoice.get("amount_due"))
+        spark_events.server_event(
+            user_id, "payment_failed", event["id"], {"amount_usd": amount / 100}, occurred_at=event["created"]
+        )
+        return
+    # Spark Checkout has a single monthly price.
+    spark_events.server_event(
+        user_id,
+        "payment_succeeded",
+        invoice["id"],
+        {"amount_usd": invoice["amount_paid"] / 100, "interval": "month"},
+        occurred_at=(invoice.get("status_transitions") or {}).get("paid_at") or event["created"],
+    )
 
 
 async def sync_subscription(event: dict, _billing_service=None) -> None:

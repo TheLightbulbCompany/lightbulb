@@ -196,21 +196,25 @@ def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account(
     assert "if(" + f + ", 1, 0) as has_account" in qs["installs"]  # "signed in" = the person owns an account
     assert "countIf(e.event = 'signin_completed'" not in qs["installs"]
     for name, q in qs.items():
-        if name not in ("installs", "downloads", "conversations"):
+        if name not in ("installs", "downloads", "conversations", "voice_cost"):
             assert f in q, name  # usage: signed-in people only
+    assert "startsWith(distinct_id, 'user_')" in qs["voice_cost"]
     assert f not in qs["downloads"] and sm._release_install() not in qs["downloads"]
 
 
 def test_queries_define_human_task_and_bound_scans():
     qs = sm.build_queries()
-    assert len(qs) <= 16  # legacy queries plus conversations
+    assert len(qs) <= 17  # legacy queries plus conversations and voice cost
     for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version"):
         assert "!= 'automation'" in qs[name], name
     assert ">= 2" in qs["doers_weekly"] and "uniq(toDate(toTimeZone(timestamp, 'UTC')))" in qs["doers_weekly"]
     assert "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)" in qs["doers_weekly"]
     assert "e.timestamp <= l.launch + interval 24 hour" in qs["installs"]  # any task in [launch, +24h]
     for name, q in qs.items():
-        assert "timestamp >= now() - interval" in q, name
+        if name == "voice_cost":
+            assert "interval 179 day" in q and "toTimeZone(timestamp, 'UTC')" in q
+        else:
+            assert "timestamp >= now() - interval" in q, name
         assert "health" not in q
     assert "seen_events" not in qs
 

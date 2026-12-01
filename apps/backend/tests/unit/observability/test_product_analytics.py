@@ -133,3 +133,28 @@ def test_a_personless_server_event_keeps_its_uuid_under_a_fresh_distinct_id(monk
     (d1, p1, k1), (d2, _, k2) = sent
     assert d1 != d2 and "user_a" not in (d1, d2) and k1["uuid"] == k2["uuid"]
     assert p1["$process_person_profile"] is False and "$set" not in p1
+
+
+def test_spark_payment_events_allow_only_payment_properties(monkeypatch):
+    from core.observability import spark_events
+
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    mock_client = MagicMock()
+    monkeypatch.setattr(product_analytics, "_client_or_none", lambda: mock_client)
+    payments = [
+        ("payment_succeeded", {"amount_usd": 20.0, "interval": "month"}),
+        ("payment_failed", {"amount_usd": 20.0}),
+        ("refund_issued", {"amount_usd": 5.0}),
+    ]
+    for event, properties in payments:
+        spark_events.server_event("user_test", event, "test_event", properties | {"note": "private"})
+
+    for call, (event, expected) in zip(mock_client.capture.call_args_list, payments, strict=True):
+        distinct_id, captured_event, properties = call.args
+        assert distinct_id == "user_test"
+        assert captured_event == event
+        assert properties == expected | {"product": "spark", "environment": "test"}
+
+    assert all(event not in spark_events.APP_EVENTS for event, _ in payments)

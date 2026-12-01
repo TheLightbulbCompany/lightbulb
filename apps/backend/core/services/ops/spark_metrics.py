@@ -25,12 +25,13 @@ import time
 from collections import Counter
 from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from typing import Any, NamedTuple
 
 from core.config import settings
 from core.services import posthog_admin
 from core.services.ops import envelope as env
-from core.services.ops import spark_accounts, spark_usage
+from core.services.ops import spark_accounts, spark_money, spark_usage
 from core.services.ops.growth import _hogql_filter, _monday, _parse_ts, _utc_date, _weeks
 
 WEEKS = 12
@@ -48,6 +49,7 @@ OK_TTL_S, FAIL_TTL_S = 300, 60
 PARALLEL, QUERY_TIMEOUT_S, BUDGET_S = 3, 15.0, 25.0
 INSTALL_CAP = 5000
 CONVERSATION_CAP = 50_000
+VOICE_COST_CAP = 50_000
 TRIAL_DAYS, TRIAL_MINUTES = 7, 120  # the trial: ends at whichever comes first (PR #5442 sends `days` on trial_started)
 TRIAL_WINDOW_DAYS = 60
 BUCKETS = (("lt5m", 5), ("lt30m", 30), ("lt2h", 120), ("lt24h", 1440))  # minutes: launch -> first human task
@@ -67,6 +69,7 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "problems": ("success", "brain_unavailable_installs_24h"),
     "downloads": ("downloads",),
     "voice_monthly": ("money",),
+    "voice_cost": (),  # Money exposes availability for each source separately.
     "subs": ("money",),
     "setup_steps": ("setup",),
     "tasks_unfinished": ("setup",),
@@ -255,6 +258,23 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
                        where startsWith(distinct_id, 'user_') group by person_id) as d on d.person_id = c.person_id
             left join (select id, toString(properties.email) as email from persons) as p on p.id = c.person_id
             limit {CONVERSATION_CAP}""",
+        # Voice per Clerk user, UTC day, and pricing provenance. Preserve unpriced groups for estimation.
+        "voice_cost": f"""
+            select v.person_id, v.uid, coalesce(p.email, ''), v.day, v.seconds, v.cost_usd, v.priced
+            from (
+                select person_id, distinct_id as uid, toString({_UTC_DAY}) as day,
+                  sum(toInt(properties.seconds)) as seconds,
+                  sum(toFloatOrNull(toString(properties.cost_usd))) as cost_usd,
+                  if(toFloatOrNull(toString(properties.cost_usd)) is null, 'unpriced',
+                     coalesce(nullIf(toString(properties.priced), ''), 'estimate')) as priced
+                from events
+                where event = 'voice_session_ended' and toString(properties.product) = 'spark'
+                  and startsWith(distinct_id, 'user_') and {w}
+                  and timestamp >= toStartOfDay(toTimeZone(now(), 'UTC')) - interval 179 day
+                group by person_id, uid, day, priced
+            ) as v
+            left join (select id, toString(properties.email) as email from persons) as p on p.id = v.person_id
+            limit {VOICE_COST_CAP}""",
         # Voice per person and UTC month (6 months): seconds = sum(voice_session_ended.seconds), sessions.
         # Minutes = seconds / 60; cost = minutes x SPARK_VOICE_USD_PER_MIN (an estimate).
         "voice_monthly": f"""
@@ -939,8 +959,11 @@ async def _refresh_posthog(
             except asyncio.TimeoutError:
                 return late
             # Reaching the explicit SQL limit can hide activity and make a returning person look new.
-            if n == "conversations" and not result["error"] and len(result["results"]) >= CONVERSATION_CAP:
-                return {**result, "error": "conversation row limit reached"}
+            if not result["error"]:
+                if n == "conversations" and len(result["results"]) >= CONVERSATION_CAP:
+                    return {**result, "error": "conversation row limit reached"}
+                if n == "voice_cost" and len(result["results"]) >= VOICE_COST_CAP:
+                    return {**result, "error": "voice cost row limit reached"}
             return result
 
     results = dict(zip(queries, await asyncio.gather(*(run(n, q) for n, q in queries.items()))))
@@ -995,21 +1018,59 @@ async def compute(include_team: bool = False, *, days: int = 7) -> _Payload:
     return await _shared(_loading_payload, key, lambda: _refresh_payload(include_team, days, now, deadline))
 
 
-async def _refresh_payload(include_team: bool, days: int, now: datetime, deadline: float) -> _Payload:
+async def _metrics_sources(include_team: bool, now: datetime, deadline: float):
     if include_team:
-        posthog, account_batch = await asyncio.gather(_posthog_results(True, now, deadline), _account_results(deadline))
-    else:
-        account_batch = await _account_results(deadline)
-        if account_batch.error:
-            return None, env.UNAVAILABLE, [{"domain": "dynamodb:accounts", "reason": account_batch.error}]
-        posthog = await _posthog_results(False, now, deadline, account_batch.excluded_ids)
+        return await asyncio.gather(_posthog_results(True, now, deadline), _account_results(deadline))
+    account_batch = await _account_results(deadline)
+    posthog = (
+        await _posthog_results(False, now, deadline, account_batch.excluded_ids) if not account_batch.error else None
+    )
+    return posthog, account_batch
+
+
+async def _money_sources(now: datetime, deadline: float):
+    async def read(call):
+        try:
+            return await asyncio.wait_for(call, max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            return None
+
+    start = datetime.combine(spark_money.source_start(now), datetime.min.time(), timezone.utc)
+    return await asyncio.gather(
+        read(spark_money.stripe_facts(now)),
+        read(spark_money.openai_costs(int(start.timestamp()), int(now.timestamp()))),
+    )
+
+
+async def _refresh_payload(include_team: bool, days: int, now: datetime, deadline: float) -> _Payload:
+    (posthog, account_batch), (stripe, costs) = await asyncio.gather(
+        _metrics_sources(include_team, now, deadline), _money_sources(now, deadline)
+    )
+    if posthog is None:
+        return None, env.UNAVAILABLE, [{"domain": "dynamodb:accounts", "reason": account_batch.error}]
+
     results = posthog.results
-    if all(r["stubbed"] for r in results.values()):
+    if all(r["stubbed"] for r in results.values()) and stripe is None and costs is None:
         return None, env.UNAVAILABLE, [{"domain": "posthog", "reason": "not configured"}]
+
+    if stripe is not None and not include_team:
+        hashes = spark_accounts.historical_test_id_hashes()
+
+        def external(row):
+            uid = row["user_id"]
+            return uid not in account_batch.excluded_ids and (
+                not hashes or sha256(uid.encode()).hexdigest() not in hashes
+            )
+
+        stripe = spark_money.StripeFacts(*([row for row in facts if external(row)] for facts in stripe))
 
     failures = {n: r["error"] or "not configured" for n, r in results.items() if r["error"] or r["stubbed"]}
     errors = [{"domain": f"posthog:{n}", "reason": reason} for n, reason in failures.items()]
     unavailable = {k for n in failures for k in QUERY_KEYS[n]}
+    if stripe is None and settings.STRIPE_SECRET_KEY:
+        errors.append({"domain": "stripe", "reason": "read unavailable"})
+    if costs is None and settings.OPENAI_LIVE_PROJECT_ID and settings.OPENAI_LIVE_VOICE_LINE_ITEMS:
+        errors.append({"domain": "openai:costs", "reason": "read unavailable"})
     accounts, account_error = None, account_batch.error
     if account_batch.rows is not None:
         try:
@@ -1029,6 +1090,13 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
     # A cached batch without a valid refresh time can only use its original request cutoff.
     snapshot = min(reported_at or posthog.fetched_at, posthog.fetched_at, now)
     data = derive(rows, now, accounts=accounts, days=days, activity_as_of=snapshot)
+    voice_rows = rows.get("voice_cost") if "voice_cost" not in failures else None
+    try:
+        money = spark_money.money(stripe, costs, voice_rows, accounts, now, days, include_team=include_team)
+    except (TypeError, ValueError):
+        errors.append({"domain": "posthog:voice_cost", "reason": "invalid rows"})
+        money = spark_money.money(stripe, costs, None, accounts, now, days, include_team=include_team)
+    data["money"].update(money)
     if data["usage"] is not None:
         data["activity_through"] = spark_usage.activity_end(snapshot).isoformat()
     computed = [stamp for r in results.values() if (stamp := _computed_at(r)) is not None]

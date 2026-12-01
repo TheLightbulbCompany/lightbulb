@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import type { SparkData } from "../../_lib/api";
-import { Channels, Cohorts, Funnel, Headline, Invites, Money, People, Reliability, Setup, Signals, Sources, Trials, kn } from "../sections";
+import { Channels, Cohorts, Funnel, Headline, Invites, People, Reliability, Setup, Signals, Sources, kn } from "../sections";
 
 const DATA: SparkData = {
   generated_at: "2026-11-24T12:00:00Z",
@@ -34,21 +34,6 @@ const DATA: SparkData = {
   people: [
     { installed: "2026-11-22", platform: "mac", version: "1.0", provider: "claude", channel: "referral", furthest: "first task", last_task: null, email: "a@b.co" },
   ],
-  money: {
-    price_usd: 20,
-    subs: {
-      paying: 2,
-      mrr_usd: 40,
-      unknown: 1,
-      trial_to_paid: [{ month: "2026-10", k: 1, n: 4, partial: true }],
-      cancellations: [{ month: "2026-11", count: 2, reasons: [{ key: "payment_failed", count: 2 }], feedback: [{ key: "too_expensive", count: 1 }] }],
-    },
-    voice: {
-      rate_usd_per_min: 0.05,
-      months: [{ month: "2026-11", minutes: 110, users: 2, p50: 55, p90: 100, cost_usd: 5.5 }],
-      top: [{ email: "top@x.co", status: "active", minutes: 100, cost_usd: 5, margin_usd: 15 }],
-    },
-  },
   time_to_first_task: [
     { bucket: "lt5m", k: 1, n: 4 },
     { bucket: "never", k: 3, n: 4 },
@@ -71,18 +56,6 @@ const DATA: SparkData = {
     versions: [{ version: "1.0", people_7d: 4 }],
     updates: [{ to_version: "1.1", installs_30d: 3 }],
   },
-  trials: {
-    started: 4,
-    truncated: false,
-    running: 1,
-    ended_minutes: 1,
-    ended_days: 1,
-    subscribed: { k: 1, n: 4 },
-    paywall: { saw: { k: 2, n: 4 }, clicked: { k: 1, n: 4 }, subscribed: { k: 1, n: 4 } },
-    minutes: { median: 30.5, p90: 119 },
-    hours_to_first_conversation: 2.5,
-    people: [{ email: "trial@x.co", started: "2026-11-20", minutes: 42.5, status: "ended-days", inferred: true }],
-  },
   invites: {
     copied: 6,
     credited_days: 3,
@@ -97,31 +70,22 @@ const DATA: SparkData = {
 
 const EMPTY: SparkData = {
   ...DATA,
-  money: { price_usd: 20, subs: null, voice: null },
   heard_from: null,
   setup: null,
   time_to_first_task: [],
   signals: { stopped: null, automations: null, features: null, crash: null, versions: null, updates: null },
-  trials: null,
   invites: null,
 };
 
 describe("spark sections", () => {
-  it("renders the money, setup and sources figures", () => {
+  it("renders the setup and sources figures", () => {
     render(
       <>
-        <Money data={DATA} />
         <Setup data={DATA} />
         <Sources data={DATA} />
       </>,
     );
-    expect(screen.getByText("MRR at list price")).toBeTruthy();
-    expect(screen.getByText("2026-10 (partial)")).toBeTruthy();
-    expect(screen.getByText("$40")).toBeTruthy();
-    expect(screen.getAllByText("1 / 4 (25%)")).toHaveLength(2); // trial to paid, under 5 min
-    expect(screen.getByText("top@x.co")).toBeTruthy();
-    expect(screen.getByText("$15.00")).toBeTruthy();
-    expect(screen.getAllByText(/estimate/).length).toBeGreaterThan(0);
+    expect(screen.getByText("1 / 4 (25%)")).toBeTruthy();
     expect(screen.getByText("3 / 4 (75%)")).toBeTruthy();
     expect(screen.getByText("6 / 10 (60%)")).toBeTruthy();
     expect(screen.getByText(/timeout 3/)).toBeTruthy();
@@ -129,58 +93,22 @@ describe("spark sections", () => {
     expect(screen.getByText("youtube")).toBeTruthy();
   });
 
-  it("puts the negative sign before the dollar sign in voice margins", () => {
-    const voice = DATA.money.voice!;
-    render(<Money data={{ ...DATA, money: { ...DATA.money, voice: {
-      ...voice,
-      top: [{ ...voice.top[0], margin_usd: -0.19 }],
-    } } }} />);
-    expect(screen.getByText("-$0.19")).toBeTruthy();
-  });
-
-  it("shows the subscription empty state alongside both voice tables", () => {
-    render(<Money data={{ ...DATA, money: { ...DATA.money, subs: null } }} />);
-    expect(screen.getByText("No subscriptions yet")).toBeTruthy();
-    expect(screen.getByRole("columnheader", { name: "Month" })).toBeTruthy();
-    expect(screen.getByRole("columnheader", { name: "Margin" })).toBeTruthy();
-    expect(screen.getByText("$5.50")).toBeTruthy();
-    expect(screen.getByText("top@x.co")).toBeTruthy();
-  });
-
   it("shows no data yet, never zeros, when events were never seen", () => {
     render(
       <>
-        <Money data={EMPTY} />
         <Setup data={EMPTY} />
         <Sources data={EMPTY} />
       </>,
     );
-    expect(screen.getAllByText("no data yet")).toHaveLength(3);
-    expect(screen.queryByText("Paying users")).toBeNull();
+    expect(screen.getAllByText("no data yet")).toHaveLength(2);
   });
 
-  it("renders the trials and invites cards, and no data yet when empty", () => {
-    const { unmount } = render(
-      <>
-        <Trials data={DATA} />
-        <Invites data={DATA} />
-      </>,
-    );
-    expect(screen.getByText("trial@x.co")).toBeTruthy();
-    expect(screen.getByText("ended-days (inferred)")).toBeTruthy();
-    expect(screen.getByText("2 / 4 (50%)")).toBeTruthy(); // saw the paywall
-    expect(screen.getAllByText("1 / 4 (25%)").length).toBeGreaterThan(0); // clicked, subscribed
-    expect(screen.getByText(/median 30.5, p90 119/)).toBeTruthy();
+  it("renders invites and its no-data state", () => {
+    const { rerender } = render(<Invites data={DATA} />);
     expect(screen.getByText("ref@x.co")).toBeTruthy();
     expect(screen.getByText(/did a first task 3 \/ 5 \(60%\)/)).toBeTruthy();
-    unmount();
-    render(
-      <>
-        <Trials data={EMPTY} />
-        <Invites data={EMPTY} />
-      </>,
-    );
-    expect(screen.getAllByText("no data yet")).toHaveLength(2);
+    rerender(<Invites data={EMPTY} />);
+    expect(screen.getByText("no data yet")).toBeTruthy();
   });
 
   it("renders the signals as counts, k / n, and the stop split", () => {

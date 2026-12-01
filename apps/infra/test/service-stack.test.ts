@@ -1,6 +1,7 @@
 import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import * as kms from "aws-cdk-lib/aws-kms";
+import { vi } from "vitest";
 import { ContainerStack } from "../lib/stacks/container-stack";
 import { NetworkStack } from "../lib/stacks/network-stack";
 import { ServiceStack } from "../lib/stacks/service-stack";
@@ -100,6 +101,60 @@ describe("ServiceStack — the Spark backend", () => {
         "STRIPE_WEBHOOK_SECRET",
       ].sort(),
     );
+  });
+
+  test("only configured production can read Spark live voice costs", () => {
+    vi.stubEnv("OPENAI_LIVE_PROJECT_ID", "proj_test_live");
+    vi.stubEnv("OPENAI_LIVE_VOICE_LINE_ITEMS", '["voice, active","voice standby"]');
+    vi.stubEnv("OPENAI_ADMIN_KEY_READY", "1");
+    try {
+      const provisioned = buildServiceStack("prod");
+      const prod = backendContainer(provisioned);
+      expect(prod.Environment).toEqual(expect.arrayContaining([
+        { Name: "OPENAI_LIVE_PROJECT_ID", Value: "proj_test_live" },
+        { Name: "OPENAI_LIVE_VOICE_LINE_ITEMS", Value: '["voice, active","voice standby"]' },
+      ]));
+      expect(prod.Secrets).toEqual(expect.arrayContaining([
+        expect.objectContaining({ Name: "OPENAI_ADMIN_KEY" }),
+        expect.objectContaining({ Name: "OPENAI_API_KEY" }),
+      ]));
+      provisioned.resourceCountIs("AWS::SecretsManager::Secret", 0);
+
+      const secretArn = (suffix: string) => ({
+        "Fn::Join": ["", [
+          "arn:", { Ref: "AWS::Partition" },
+          `:secretsmanager:us-east-1:877352799272:secret:lightbulb/prod/openai_admin_key${suffix}`,
+        ]],
+      });
+      expect(prod.Secrets.find(({ Name }: { Name: string }) => Name === "OPENAI_ADMIN_KEY").ValueFrom)
+        .toEqual(secretArn(""));
+      const [taskDefinition] = Object.values(provisioned.findResources("AWS::ECS::TaskDefinition"));
+      const [executionRoleId] = taskDefinition.Properties.ExecutionRoleArn["Fn::GetAtt"];
+      const adminPolicies = Object.values(provisioned.findResources("AWS::IAM::Policy"))
+        .filter(({ Properties }) => JSON.stringify(Properties.PolicyDocument).includes("openai_admin_key"));
+      expect(adminPolicies).toHaveLength(1);
+      expect(adminPolicies[0].Properties.Roles).toEqual([{ Ref: executionRoleId }]);
+      const adminStatements = adminPolicies[0].Properties.PolicyDocument.Statement
+        .filter(({ Resource }: { Resource: unknown }) => JSON.stringify(Resource).includes("openai_admin_key"));
+      expect(adminStatements).toEqual([{
+        Action: ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
+        Effect: "Allow",
+        Resource: secretArn("-??????"),
+      }]);
+
+      const dev = buildServiceStack("dev");
+      vi.stubEnv("OPENAI_ADMIN_KEY_READY", "");
+      const unprovisioned = buildServiceStack("prod");
+      for (const template of [dev, unprovisioned]) {
+        expect(backendContainer(template).Environment.map(({ Name }: { Name: string }) => Name))
+          .not.toContain("OPENAI_LIVE_PROJECT_ID");
+        expect(JSON.stringify(template.toJSON())).not.toContain("openai_admin_key");
+        expect(backendContainer(template).Secrets.map(({ Name }: { Name: string }) => Name))
+          .toContain("OPENAI_API_KEY");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test("only production receives the PostHog ingestion key", () => {

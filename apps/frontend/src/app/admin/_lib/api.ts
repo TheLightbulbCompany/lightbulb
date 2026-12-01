@@ -102,6 +102,45 @@ export interface Usage {
   comebacks: number;
 }
 
+export interface MoneyData {
+  tiles: Record<"mrr" | "revenue" | "refunds" | "paying" | "voice_cost" | "margin", {
+    value: number | null;
+    prev: number | null;
+  }>;
+  voice_cost_source: "openai" | "sessions" | null;
+  voice_cost_estimate: boolean;
+  voice_cost_prev_estimate?: boolean;
+  openai_project?: { reported_usd: number | null; reported_days: number | null; expected_days: number };
+  monthly: {
+    month: string;
+    revenue: number | null;
+    refunds: number | null;
+    voice_cost: number | null;
+    openai_cost: number | null;
+    estimate: boolean | null;
+  }[];
+  per_user: {
+    email: string;
+    status: string;
+    revenue: number | null;
+    voice_min: number | null;
+    cost: number | null;
+    margin: number | null;
+    estimate: boolean;
+  }[];
+  trial_to_paid: { k: number | null; n: number | null };
+  checks: {
+    name: string;
+    ours: number | null;
+    theirs: number | null;
+    ok: boolean | null;
+    scope?: "live_project";
+    estimate?: boolean;
+    difference_usd?: number | null;
+    reason?: "team_excluded" | "billing_incomplete" | "sessions_unavailable" | "coverage_unverified" | null;
+  }[];
+}
+
 export interface SparkData {
   overview?: Overview | null;
   usage?: Usage | null;
@@ -134,23 +173,7 @@ export interface SparkData {
   downloads: { key: string; count: number }[];
   channels: { channel: string; activated_24h: Kn }[];
   people: SparkPerson[];
-  money: {
-    price_usd: number;
-    /** null = no subscription_updated seen yet. */
-    subs: {
-      paying: number;
-      mrr_usd: number;
-      unknown: number;
-      trial_to_paid: { month: string; k: number; n: number; partial: boolean }[];
-      cancellations: { month: string; count: number; reasons: SparkCount[]; feedback: SparkCount[] }[];
-    } | null;
-    /** null = no voice_session_ended seen yet. */
-    voice: {
-      rate_usd_per_min: number;
-      months: { month: string; minutes: number; users: number; p50: number; p90: number; cost_usd: number }[];
-      top: { email: string | null; status: string; minutes: number; cost_usd: number; margin_usd: number }[];
-    } | null;
-  };
+  money?: MoneyData;
   time_to_first_task: { bucket: string; k: number; n: number }[];
   /** null = nobody has answered "how did you hear" yet. */
   heard_from: { choice: string; installs: number; activated_24h: Kn }[] | null;
@@ -174,21 +197,6 @@ export interface SparkData {
     versions: { version: string; people_7d: number }[] | null;
     updates: { to_version: string; installs_30d: number }[] | null;
   };
-  /** Trials started in the last 60 days. null = no trial_started seen yet. */
-  trials: {
-    started: number;
-    truncated: boolean;
-    running: number;
-    ended_minutes: number;
-    ended_days: number;
-    subscribed: Kn;
-    /** Of everyone who started: saw the paywall (trial_ended), clicked Upgrade, subscribed. */
-    paywall: { saw: Kn; clicked: Kn; subscribed: Kn };
-    minutes: { median: number; p90: number } | null;
-    hours_to_first_conversation: number | null;
-    /** inferred = an end worked out from minutes and days, because the server sent no trial_ended. */
-    people: { email: string | null; started: string; minutes: number; status: "trial" | "ended-minutes" | "ended-days" | "paying"; inferred: boolean }[];
-  } | null;
   /** Last 60 days. null = nothing seen yet. */
   invites: {
     /** people who copied their invite link */

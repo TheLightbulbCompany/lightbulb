@@ -27,6 +27,16 @@ describe("deploy.yml", () => {
     expect(dev).not.toContain("prod/");
   });
 
+  it("passes the Spark live OpenAI configuration only to the prod deployment", () => {
+    const prod = job("prod");
+    for (const name of ["OPENAI_LIVE_PROJECT_ID", "OPENAI_LIVE_VOICE_LINE_ITEMS", "OPENAI_ADMIN_KEY_READY"]) {
+      const binding = `${name}: ${"$"}{{ vars.${name} }}`;
+      expect(prod).toContain(binding);
+      expect(yaml.split(binding)).toHaveLength(2);
+    }
+    expect(yaml).not.toContain("secrets.OPENAI_ADMIN_KEY");
+  });
+
   it("only these two jobs exist, and runs queue instead of evicting each other", () => {
     const jobs = yaml.slice(yaml.indexOf("\njobs:\n"));
     expect([...jobs.matchAll(/^ {2}([A-Za-z0-9_-]+):$/gm)].map((m) => m[1])).toEqual(["dev", "prod"]);

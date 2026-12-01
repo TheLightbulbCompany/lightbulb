@@ -24,6 +24,7 @@ path, so every failure is swallowed (logged) rather than raised.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 
@@ -72,6 +73,7 @@ def capture_product_event(
     set_person: dict | None = None,
     set_once: dict | None = None,
     event_uuid: str | None = None,
+    timestamp: datetime | None = None,
 ) -> None:
     """Capture one PostHog product event keyed on the subscriber's Clerk id.
 
@@ -82,9 +84,9 @@ def capture_product_event(
     provider_choice) for segmentation. ``event_uuid`` is forwarded as the
     capture ``uuid`` — a DETERMINISTIC id (e.g. uuid5 of a runId) lets PostHog
     ingestion drop exact duplicates, giving effectively-once emission across
-    backend restarts. No-op — logged, never raised — when the write key is
-    unset, the client failed to init, or capture errors; telemetry must not
-    break the billing path.
+    backend restarts when ``timestamp`` falls on the same UTC day. Capture is
+    best effort when the write key is unset, the client failed to initialize,
+    or the capture fails.
     """
     client = _client_or_none()
     if not distinct_id:
@@ -101,7 +103,7 @@ def capture_product_event(
     if set_once:
         props["$set_once"] = {**props.get("$set_once", {}), **set_once}
     if client is not None:
-        _send(client, distinct_id, event, props, event_uuid)
+        _send(client, distinct_id, event, props, event_uuid, timestamp)
 
 
 def alias_product_person(*, person_id: str, anonymous_id: str) -> None:
@@ -127,11 +129,13 @@ def flush() -> None:
         logger.warning("PostHog flush failed", exc_info=True)
 
 
-def _send(client: Any, distinct_id: str, event: str, props: dict, event_uuid: str | None) -> None:
+def _send(
+    client: Any, distinct_id: str, event: str, props: dict, event_uuid: str | None, timestamp: datetime | None
+) -> None:
     try:
-        if event_uuid:
-            client.capture(distinct_id, event, props, uuid=event_uuid)
-        else:
-            client.capture(distinct_id, event, props)
+        options: dict[str, str | datetime] = {"uuid": event_uuid} if event_uuid else {}
+        if timestamp is not None:
+            options["timestamp"] = timestamp
+        client.capture(distinct_id, event, props, **options)
     except Exception:
         logger.warning("PostHog capture failed (event=%s owner=%s)", event, distinct_id, exc_info=True)

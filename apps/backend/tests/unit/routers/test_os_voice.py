@@ -754,6 +754,65 @@ async def test_usage_is_recorded_and_the_close_counts_once(ddb, clock, openai, s
     assert person["os_voice_seconds"] == 15 and "os_voice_active" not in person
 
 
+async def test_usage_updated_tracks_active_and_standby(ddb, clock, openai, sockets):
+    sid = await opened_session()
+    await until(lambda: sockets)
+    first, latest, replay = usage(60), usage(180), usage(90)
+    first["usage"].update(active_seconds=45, paused_seconds=15)
+    latest["usage"].update(active_seconds=60, paused_seconds=120)
+    replay["usage"].update(active_seconds=50, paused_seconds=40)
+    sockets[0].push(first, latest, replay)
+    await until(lambda: rec(ddb, sid).get("usageSeconds") == 180)
+    row = rec(ddb, sid)
+    assert (row["activeSeconds"], row["standbySeconds"]) == (60, 120)
+
+
+async def test_session_ended_carries_cost(ddb, clock, openai, sockets, users, captured):
+    sid = await opened_session()
+    await until(lambda: sockets)
+    final = closed(180)
+    final["usage"].update(active_seconds=60, paused_seconds=120)
+    sockets[0].push(final, final)
+    await until(lambda: idle())
+    row = rec(ddb, sid)
+    assert (row["usageSeconds"], row["activeSeconds"], row["standbySeconds"]) == (180, 60, 120)
+    ((_, _, props),) = [c for c in captured if c[1] == "voice_session_ended"]
+    assert (props["seconds"], props["cost_usd"], props["priced"]) == (180, 0.09, "usage")
+    assert users.get_item(Key={"user_id": "user_a"})["Item"]["os_voice_seconds"] == 180
+
+
+@pytest.mark.parametrize("split", [{}, {"active_seconds": 60}, {"active_seconds": 60, "paused_seconds": 100}])
+async def test_session_ended_without_split_is_estimate(ddb, clock, openai, sockets, captured, split):
+    sid = await opened_session()
+    await until(lambda: sockets)
+    first = usage(60)
+    first["usage"].update(active_seconds=0, paused_seconds=60)
+    sockets[0].push(first)
+    await until(lambda: rec(ddb, sid).get("usageSeconds") == 60)
+    final = closed(181)
+    final["usage"].update(split)
+    sockets[0].push(final)
+    await until(lambda: idle())
+    row = rec(ddb, sid)
+    assert row["usageSeconds"] == 181 and "activeSeconds" not in row and "standbySeconds" not in row
+    ((_, _, props),) = [c for c in captured if c[1] == "voice_session_ended"]
+    assert (props["seconds"], props["cost_usd"], props["priced"]) == (181, 0.150833, "estimate")
+
+
+async def test_final_total_requires_its_own_split_for_usage_pricing(ddb, clock, openai, sockets, users, captured):
+    sid = await opened_session()
+    await until(lambda: sockets)
+    interim = usage(180)
+    interim["usage"].update(active_seconds=60, paused_seconds=120)
+    sockets[0].push(interim)
+    await until(lambda: rec(ddb, sid).get("activeSeconds") == 60)
+    sockets[0].push(closed(180))
+    await until(lambda: idle())
+    ((_, _, props),) = [c for c in captured if c[1] == "voice_session_ended"]
+    assert (props["seconds"], props["cost_usd"], props["priced"]) == (180, 0.15, "estimate")
+    assert users.get_item(Key={"user_id": "user_a"})["Item"]["os_voice_seconds"] == 180
+
+
 async def test_account_ending_mid_session_closes_it(ddb, clock, openai, sockets, users):
     sid = await opened_session()
     await until(lambda: sockets)

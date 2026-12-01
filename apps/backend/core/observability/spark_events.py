@@ -9,6 +9,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from core.observability import product_analytics
 
@@ -37,6 +38,10 @@ def _bool(v: object) -> bool:
 
 def _seconds(v: object) -> bool:
     return type(v) is int and 0 <= v <= 86400
+
+
+def _nonnegative_amount(v: object) -> bool:
+    return type(v) in (int, float) and 0 <= v < float("inf")
 
 
 _METHOD = _enum("apple", "google", "email")
@@ -135,6 +140,25 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     },
 }
 
+# Enforced for the server event families listed here. None keeps existing trusted properties as supplied.
+SERVER_EVENT_PROPERTIES: dict[str, dict[str, Callable[[object], bool] | None]] = {
+    "payment_succeeded": {"amount_usd": _nonnegative_amount, "interval": _enum("month")},
+    "payment_failed": {"amount_usd": _nonnegative_amount},
+    "refund_issued": {"amount_usd": _nonnegative_amount},
+    "voice_session_ended": {
+        "seconds": None,
+        "kind": None,
+        "ended_reason": None,
+        "brain": None,
+        "platform": None,
+        "full_access": None,
+        "model": None,
+        "app_version": None,
+        "cost_usd": _nonnegative_amount,
+        "priced": _enum("usage", "estimate"),
+    },
+}
+
 
 # The fixed fields every app event body may carry: body key, then the property it becomes and its validator.
 COMMON: dict[str, tuple[str, Callable[[object], bool]]] = {
@@ -178,21 +202,28 @@ def server_event(
     now: int = 0,
     set_once: dict | None = None,
     personless: bool = False,
+    *,
+    occurred_at: int | None = None,
 ) -> None:
     """One server-side Spark event on the person, with `facts(row, now)` set on them when a row is given.
     `key` makes the event uuid deterministic, so a retried request or a redelivered webhook is dropped by
-    PostHog. `set_once` goes on the person as `$set_once`. `personless` sends it under a fresh random distinct id
+    PostHog within the same UTC day. Set `occurred_at` to the source timestamp for events replayed on later days.
+    `set_once` goes on the person as `$set_once`. `personless` sends it under a fresh random distinct id
     with `$process_person_profile: false`, so it creates or changes no person (the key still sets the uuid).
     Never raises."""
     try:
+        props = properties or {}
+        if event in SERVER_EVENT_PROPERTIES:
+            rules = SERVER_EVENT_PROPERTIES[event]
+            props = {k: v for k, v in props.items() if k in rules and (rules[k] is None or rules[k](v))}
         product_analytics.capture_product_event(
             distinct_id=str(uuid.uuid4()) if personless else user_id,
             event=event,
-            properties={**(properties or {}), "product": PRODUCT}
-            | ({"$process_person_profile": False} if personless else {}),
+            properties={**props, "product": PRODUCT} | ({"$process_person_profile": False} if personless else {}),
             set_person=facts(row, now) if row is not None else None,
             set_once=set_once,
             event_uuid=str(uuid.uuid5(NS, f"{event}:{key}")),
+            timestamp=datetime.fromtimestamp(occurred_at, UTC) if occurred_at is not None else None,
         )
     except Exception:  # noqa: BLE001  analytics never fails the caller
         logger.warning("spark event %s not captured", event, exc_info=True)

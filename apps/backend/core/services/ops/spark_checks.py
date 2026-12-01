@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import math
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -307,7 +308,7 @@ def _check(name, compare, *args):
         return _result(name, None, None, "Source data unavailable for comparison")
 
 
-async def run_checks(now: datetime) -> dict:
+async def run_checks(now: datetime, *, read_account_rows: Callable[[], Awaitable[list[dict]]] | None = None) -> dict:
     now = now.astimezone(UTC)
     end = int(datetime.combine(now.date(), time.min, UTC).timestamp())
     day = now.date() - timedelta(days=1)
@@ -315,7 +316,7 @@ async def run_checks(now: datetime) -> dict:
     day = day.isoformat()
 
     async def read_accounts():
-        rows = await spark_accounts.account_rows(consistent=True)
+        rows = await (read_account_rows() if read_account_rows else spark_accounts.account_rows(consistent=True))
         return (
             rows,
             spark_accounts.accounts_from_rows(rows, int(now.timestamp()), include_team=True),

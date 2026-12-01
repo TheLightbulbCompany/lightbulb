@@ -22,7 +22,9 @@ const backend = resolve(__dirname, "../../../backend");
 
 function reconciliationCode(): lambda.Code {
   return lambda.Code.fromAsset(backend, {
-    exclude: [".env*", ".venv", ".pytest_cache", ".ruff_cache", ".coverage*", "**/__pycache__", "tests"],
+    // Native wheels and copied sources are deterministic. Fingerprint the packaged
+    // output so changes to the local bundler also change the deployed asset.
+    assetHashType: cdk.AssetHashType.OUTPUT,
     bundling: {
       image: lambda.Runtime.PYTHON_3_12.bundlingImage,
       local: {
@@ -59,7 +61,6 @@ export class SparkNightlyCheckStack extends cdk.Stack {
     const bucket = sparkStoreNames("prod").bucket;
     const bucketArn = `arn:${this.partition}:s3:::${bucket}`;
     const secretNames: Record<string, string> = {
-      CHECK_SECRET_CLERK_ISSUER: "lightbulb/prod/clerk_issuer",
       CHECK_SECRET_STRIPE_SECRET_KEY: "lightbulb/prod/stripe_secret_key",
       CHECK_SECRET_POSTHOG_PROJECT_API_KEY: "lightbulb/prod/posthog_project_api_key",
     };

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import * as lambda from "aws-cdk-lib/aws-lambda";
@@ -37,6 +39,7 @@ test("the nightly Lambda runs daily and accesses only its result prefix and read
       PLATFORM_ADMIN_USER_IDS: "admin",
       SPARK_INTERNAL_USER_IDS: "internal",
       CHECK_SECRET_OPENAI_ADMIN_KEY: Match.absent(),
+      CHECK_SECRET_CLERK_ISSUER: Match.absent(),
     }) },
   });
   const statements = Object.values(template.findResources("AWS::IAM::Policy"))
@@ -57,7 +60,6 @@ test("the nightly Lambda runs daily and accesses only its result prefix and read
     expect.objectContaining({
       Action: "secretsmanager:GetSecretValue",
       Resource: [
-        arn(":secretsmanager:us-east-1:123456789012:secret:lightbulb/prod/clerk_issuer-??????"),
         arn(":secretsmanager:us-east-1:123456789012:secret:lightbulb/prod/stripe_secret_key-??????"),
         arn(":secretsmanager:us-east-1:123456789012:secret:lightbulb/prod/posthog_project_api_key-??????"),
       ],
@@ -97,4 +99,11 @@ test("only the production stage owns a nightly check", () => {
 
   expect(dev.node.children.some(child => child instanceof SparkNightlyCheckStack)).toBe(false);
   expect(prod.node.children.filter(child => child instanceof SparkNightlyCheckStack)).toHaveLength(1);
+});
+
+
+test("backend changes trigger the workflow that validates the Lambda ZIP", () => {
+  const workflow = readFileSync(resolve(__dirname, "../../../.github/workflows/infra-ci.yml"), "utf8");
+  expect(workflow).toContain('- "apps/backend/**"');
+  expect(workflow).toContain("cdk synth");
 });

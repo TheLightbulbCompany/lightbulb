@@ -5,10 +5,11 @@ import { ErrorBanner } from "@/components/admin/ErrorBanner";
 
 import { getSpark } from "../_lib/api";
 import { Header, type SparkTab } from "./header";
+import { Money } from "./money";
 import { Overview } from "./overview";
 import { Usage } from "./usage";
 import { DoersChart } from "./charts";
-import { Channels, Cohorts, Funnel, Headline, Invites, Money, People, Reliability, Setup, Signals, Sources, Trials } from "./sections";
+import { Channels, Cohorts, Funnel, Headline, Invites, People, Reliability, Setup, Signals, Sources } from "./sections";
 
 export const dynamic = "force-dynamic";
 // The backend may take up to 25 seconds (the first load after a query changes); the API gateway allows 30.
@@ -55,8 +56,8 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
         />
       ) : null}
 
-      {data && (tab === "growth" || tab === "money" || tab === "quality") ? (
-        <p className="text-sm text-muted-foreground">These panels use their own reporting periods. The date range above applies to rolling Overview and Usage metrics.</p>
+      {data && (tab === "growth" || tab === "quality") ? (
+        <p className="text-sm text-muted-foreground">These panels use their own reporting periods. The date range above applies to rolling Overview, Usage and Money metrics.</p>
       ) : null}
 
       {data?.truncated && (tab === "growth" || tab === "quality") ? (
@@ -105,14 +106,13 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
       ) : null}
 
       {data && tab === "money" ? (
-        <>
-          <Section title="Money" keys={["money"]} off={off}>
-            <Money data={data} />
-          </Section>
-          <Section title="Trials" keys={["trials"]} off={off}>
-            <Trials data={data} />
-          </Section>
-        </>
+        data.money?.tiles ? (
+          <Money data={data.money} days={days} team={team} />
+        ) : (
+          <Card title="Money">
+            <p className="text-sm text-muted-foreground">Money metrics are unavailable.</p>
+          </Card>
+        )
       ) : null}
 
       {data && tab === "quality" ? (

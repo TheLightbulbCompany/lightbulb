@@ -6,15 +6,18 @@ const getSpark = vi.fn();
 vi.mock("@clerk/nextjs/server", () => ({ auth: async () => ({ getToken: async () => "t" }) }));
 vi.mock("../../_lib/api", () => ({ getSpark: (...a: unknown[]) => getSpark(...a) }));
 vi.mock("../charts", () => ({ DoersChart: () => null, WeeklyPeopleChart: () => null }));
-vi.mock("../sections", () => {
+vi.mock(import("../sections"), async (importOriginal) => {
   const stub = (name: string) => {
     const C = () => <div>{name} ok</div>;
     C.displayName = name;
     return C;
   };
-  return Object.fromEntries(
-    ["Channels", "Cohorts", "Funnel", "Headline", "Invites", "Money", "People", "Reliability", "Setup", "Signals", "Sources", "Trials"].map((n) => [n, stub(n)]),
-  );
+  return {
+    ...(await importOriginal()),
+    ...Object.fromEntries(
+      ["Channels", "Cohorts", "Funnel", "Headline", "Invites", "People", "Reliability", "Setup", "Signals", "Sources"].map((n) => [n, stub(n)]),
+    ),
+  };
 });
 
 import AdminSparkPage from "../page";
@@ -146,15 +149,40 @@ describe("spark page", () => {
     expect(screen.queryByText("Headline")).toBeNull();
   });
 
-  it("replaces only the failed section with a placeholder", async () => {
+  it("renders the Money tab at the selected range when legacy analytics are unavailable", async () => {
+    const metric = { value: 0, prev: 0 };
     getSpark.mockResolvedValue({
-      data: { generated_at: "now", truncated: false, unavailable: ["money"] },
+      data: {
+        unavailable: ["money", "trials"],
+        money: {
+          tiles: { mrr: metric, revenue: { value: 35, prev: 20 }, refunds: metric, paying: metric, voice_cost: metric, margin: metric },
+          voice_cost_source: "sessions",
+          voice_cost_estimate: false,
+          monthly: [],
+          per_user: [],
+          trial_to_paid: { k: 1, n: 4 },
+          checks: [],
+        },
+      },
       source_state: "partial",
       errors: [{ domain: "posthog:subs", reason: "timeout" }],
     });
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money", days: "90" }) }));
+    expect(getSpark).toHaveBeenCalledWith("t", 90, false);
+    expect(screen.getByRole("link", { name: "Money" }).getAttribute("aria-current")).toBe("page");
+    expect(screen.getByText(/Last 90 days .*compared/)).toBeTruthy();
+    expect(screen.getByText("$35.00")).toBeTruthy();
+    expect(screen.getByText("1 / 4 (25%)")).toBeTruthy();
+    expect(screen.queryByText(/panels use their own reporting periods/)).toBeNull();
+  });
+
+  it("shows Money as unavailable when the API has no Money figures", async () => {
+    getSpark.mockResolvedValue({
+      data: { money: { subs: null, voice: null } },
+      source_state: "ok",
+      errors: [],
+    });
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
-    expect(screen.getByText("couldn't load")).toBeTruthy();
-    expect(screen.queryByText("Money ok")).toBeNull();
-    expect(screen.getByText("Trials ok")).toBeTruthy();
+    expect(screen.getByText("Money metrics are unavailable.")).toBeTruthy();
   });
 });

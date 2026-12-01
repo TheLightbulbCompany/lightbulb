@@ -133,7 +133,6 @@ export function Reliability({ data }: { data: SparkData }) {
 }
 
 const NO_DATA = <div className="text-xs text-muted-foreground">no data yet</div>;
-const usd = (v: number) => `${v < 0 ? "-" : ""}$${Math.abs(v).toFixed(2)}`;
 const counts = (c: { key: string; count: number }[]) => c.map((x) => `${x.key} ${x.count}`).join(", ") || "none";
 const WITHIN: Record<string, string> = { lt5m: "< 5 min", lt30m: "< 30 min", lt2h: "< 2 h", lt24h: "< 24 h", later: "later", never: "never" };
 
@@ -180,49 +179,6 @@ export function Setup({ data }: { data: SparkData }) {
         )}
       </Card>
     </div>
-  );
-}
-
-export function Money({ data }: { data: SparkData }) {
-  const { subs, voice, price_usd } = data.money;
-  return (
-    <Card title="Money">
-      <div className="space-y-4">
-        {subs ? (
-          <>
-            <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
-              <MetricStat label="Paying users" value={subs.paying} hint="latest status is active" />
-              <MetricStat label="MRR at list price" value={`$${subs.mrr_usd}`} hint={`paying x $${price_usd}`} />
-              <MetricStat label="Status unknown" value={subs.unknown} hint="subscribed before status tracking" />
-            </div>
-            <Table head={["Account created", "Reached paying"]} rows={subs.trial_to_paid.map((t) => [weekLabel(t.month, t.partial), kn(t)])} />
-            <Table
-              head={["Cancelled in", "Count", "Reasons", "Feedback"]}
-              rows={subs.cancellations.map((c) => [c.month, c.count, counts(c.reasons), counts(c.feedback)])}
-            />
-          </>
-        ) : (
-          <p className="text-xs text-muted-foreground">No subscriptions yet</p>
-        )}
-        {voice ? (
-          <>
-            <Table
-              head={["Month", "Minutes", "Users", "Median / user", "p90 / user", "Cost (estimate)"]}
-              rows={voice.months.map((m) => [m.month, m.minutes, m.users, m.p50, m.p90, usd(m.cost_usd)])}
-            />
-            <p className="text-xs text-muted-foreground">
-              Cost is an estimate: minutes x ${voice.rate_usd_per_min}/min. Top 20 by voice minutes this month.
-            </p>
-            <Table
-              head={["User", "Status", "Minutes", "Cost (estimate)", "Margin"]}
-              rows={voice.top.map((u) => [u.email ?? "—", u.status, u.minutes, usd(u.cost_usd), usd(u.margin_usd)])}
-            />
-          </>
-        ) : (
-          NO_DATA
-        )}
-      </div>
-    </Card>
   );
 }
 
@@ -292,47 +248,6 @@ export function Signals({ data }: { data: SparkData }) {
         </div>
       </Card>
     </div>
-  );
-}
-
-export function Trials({ data }: { data: SparkData }) {
-  const t = data.trials;
-  return (
-    <Card title="Trials (started in the last 60 days)">
-      {t ? (
-        <div className="space-y-4">
-          {t.truncated ? (
-            <p className="text-xs text-destructive">Trial list hit its 5000-row cap; the oldest trials are missing.</p>
-          ) : null}
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-5">
-            <MetricStat label="Started" value={t.started} />
-            <MetricStat label="Still running" value={t.running} />
-            <MetricStat label="Used all minutes" value={t.ended_minutes} hint="ended by the voice limit" />
-            <MetricStat label="Ran out of days" value={t.ended_days} hint="ended by the 7 days" />
-            <MetricStat label="Subscribed" value={kn(t.subscribed)} />
-          </div>
-          <p className="text-xs text-muted-foreground">
-            Voice minutes in the trial: {t.minutes ? `median ${t.minutes.median}, p90 ${t.minutes.p90}` : "—"}. Account to first
-            conversation, median: {t.hours_to_first_conversation === null ? "—" : `${t.hours_to_first_conversation} h`}. A person
-            counts once, as paying, else how the server ended the trial, else inferred from minutes and days, else running.
-          </p>
-          <Table
-            head={["Paywall, of people who started", "People"]}
-            rows={[
-              ["Saw it (trial ended)", kn(t.paywall.saw)],
-              ["Clicked Upgrade", kn(t.paywall.clicked)],
-              ["Subscribed", kn(t.paywall.subscribed)],
-            ]}
-          />
-          <Table
-            head={["Email", "Started", "Minutes", "Status"]}
-            rows={t.people.map((p) => [p.email ?? "—", p.started, p.minutes, p.inferred ? `${p.status} (inferred)` : p.status])}
-          />
-        </div>
-      ) : (
-        NO_DATA
-      )}
-    </Card>
   );
 }
 

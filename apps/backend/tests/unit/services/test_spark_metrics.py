@@ -1179,9 +1179,10 @@ async def test_refresh_omits_retired_dashboard_queries_and_payload():
 
 @pytest.mark.parametrize("metrics_configured", [False, True])
 @pytest.mark.parametrize("age, elapsed_seconds, stale", [(36, 0, False), (36, 1, True), (36.1, 0, True)])
+@pytest.mark.parametrize("missing_voice_coverage", [False, True])
 @pytest.mark.asyncio
 async def test_compute_shows_latest_nightly_report_with_response_freshness(
-    monkeypatch, age, elapsed_seconds, stale, metrics_configured
+    monkeypatch, age, elapsed_seconds, stale, metrics_configured, missing_voice_coverage
 ):
     clock = datetime(2026, 12, 3, 14, tzinfo=timezone.utc)
 
@@ -1209,13 +1210,15 @@ async def test_compute_shows_latest_nightly_report_with_response_freshness(
             }
         ],
     }
+    if missing_voice_coverage:
+        report["checks"][0] = spark_checks.voice_cost((3.7, 0, False), 4.1, False)
     report["checks"].extend(
         {"name": name, "ours": 0, "theirs": 0, "ok": True}
         for name in ("Paying people", "Revenue yesterday", "Outside accounts")
     )
     uid = "user_test_voice_reset"
     monkeypatch.setattr(spark_checks, "_RESET_SECONDS", {sha256(uid.encode()).hexdigest(): 30})
-    report["checks"].append(spark_checks.voice_seconds([{"user_id": uid, "voice_s": 300}], {uid: 10}))
+    report["checks"].append(spark_checks.voice_seconds([{"user_id": uid, "voice_s": 300}], {uid: (10, 10)}))
     report["checks"].append(
         {
             "name": "Dev leak",
@@ -1246,7 +1249,14 @@ async def test_compute_shows_latest_nightly_report_with_response_freshness(
     assert state == ("ok" if metrics_configured else "partial")
     assert data["checks"]["stale"] is stale
     assert data["checks"]["ran_at"] == report["ran_at"]
-    assert data["checks"]["checks"][:1] == [{"name": "Voice cost yesterday", "ours": 3.7, "theirs": 4.1, "ok": False}]
+    voice = data["checks"]["checks"][0]
+    if missing_voice_coverage:
+        assert (
+            voice["explanation"]
+            == "DynamoDB and PostHog do not establish complete voice-session coverage for the UTC day."
+        )
+    else:
+        assert voice == {"name": "Voice cost yesterday", "ours": 3.7, "theirs": 4.1, "ok": False}
     assert data["checks"]["checks"][-2]["explanation"] == "PostHog voice history does not cover a recorded trial reset."
     assert data["checks"]["checks"][-1]["explanation"] == (
         "Shared PostHog project contains 3 Spark events tagged outside prod and 1 with no environment."

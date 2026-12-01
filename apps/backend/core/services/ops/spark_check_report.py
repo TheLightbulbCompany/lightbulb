@@ -35,6 +35,7 @@ _EXACT_EXPLANATIONS = frozenset(
         "PostHog voice history does not cover a recorded trial reset.",
         "PostHog payments and Stripe paid invoices or refunds differ before netting.",
         "DynamoDB and PostHog outside account identities differ after applying the rollout baseline.",
+        "DynamoDB and PostHog do not establish complete voice-session coverage for the UTC day.",
         "Voice session billing cannot be assigned to a UTC day.",
         "Source data unavailable for comparison",
     }

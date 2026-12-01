@@ -398,12 +398,18 @@ async def crash_optout_status(user_id: str, crashed_at_ms: int) -> bool | None:
         return None
     if not item or item.get("os_deleted_at"):
         return True
-    off = item.get("os_analytics_off")
-    withdrawn_at = max(item.get("os_analytics_withdrawn_at", 0), item.get("os_analytics_at", 0) if off else 0)
-    if withdrawn_at >= crashed_at_ms * 1_000_000:
-        return True
-    # A crash after the last withdrawal may follow a local enable that has yet to reach us.
-    return None if off else False
+    crash_ns = crashed_at_ms * 1_000_000
+    choice_at = item.get("os_analytics_at", 0)
+    withdrawn_at = item.get("os_analytics_withdrawn_at", 0)
+    # The latest enabled choice must precede the crash. A subsequent enable, even a
+    # repeat, cannot establish earlier consent. This also works with old consent writers
+    # that update only the choice timestamp and flag. Untouched accounts default to on.
+    return bool(
+        item.get("os_analytics_off")
+        or choice_at >= crash_ns
+        or withdrawn_at >= crash_ns
+        or (withdrawn_at and choice_at <= withdrawn_at)
+    )
 
 
 # --- write and delete ---------------------------------------------------------------------------------------

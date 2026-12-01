@@ -692,19 +692,26 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
     distinct_id = auth.user_id if auth else install_id
     if body.get("event") == "problem_raised" and body.get("crashId") is not None:
         return Response(status_code=204)  # The initial durable format has no account or consent scope.
+    ack = Response(status_code=204)
     if auth and body.get("event") == "analytics_optout_set":  # privacy: never lost to the rate limit
         on = spark_events.allowed_properties("analytics_optout_set", body.get("properties")).get("on")
-        if on is False:
-            os_voice.spawn(os_voice.stop_transcripts(auth.user_id, opt_at))
-        elif on is True:
-            os_voice.spawn(os_voice.clear_opt_out(auth.user_id, opt_at))
+        if on is not None:
+            write = os_voice.clear_opt_out if on else os_voice.stop_transcripts
+            if body.get("platform") == "windows":
+                try:
+                    await write(auth.user_id, opt_at, require_write=True)
+                except (ClientError, BotoCoreError):
+                    return Response(status_code=503)
+                ack.headers["spark-consent-ack"] = "1"
+            else:
+                os_voice.spawn(write(auth.user_id, opt_at))
     if auth and body.get("event") != "analytics_optout_set" and await spark_store.opted_out(auth.user_id):
-        return Response(status_code=204)
+        return ack
     if _unreleased(body):  # after the opt-out above; a 204 like any dropped event, so the app's gates behave the same
         put_metric("spark_events.dropped_no_release_version")
-        return Response(status_code=204)
+        return ack
     if (not auth and not _PER_IP.allow(_extract_caller_ip(request))) or not _PER_ID.allow(distinct_id):
-        return Response(status_code=204)
+        return ack
     try:
         if auth and await _link_install(auth.user_id, install_id):
             product_analytics.alias_product_person(person_id=auth.user_id, anonymous_id=install_id)
@@ -730,7 +737,7 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
                 os_voice.spawn(os_voice.mark_task(auth.user_id, props["task_id"]))  # a valid id: allowed_properties
     except Exception:  # noqa: BLE001  analytics never fails the app
         logger.warning("os event not captured", exc_info=True)
-    return Response(status_code=204)
+    return ack
 
 
 @router.post("/crash", status_code=202, operation_id="os_crash")
@@ -748,13 +755,17 @@ async def post_crash(request: Request, auth: AuthContext | None = Depends(get_op
         or not 0 < crashed_at <= time.time_ns() // 1_000_000
         or type(attempt) is not int
         or not 1 <= attempt <= 1_000_000
-        or scope not in ("account", "signed_out")
+        or scope not in ("account", "signed_out", "account_consent_v2", "signed_out_consent_v2")
         or common.get("platform") != "windows"
         or "app_version" not in common
     ):
         return Response(status_code=400)
-    if (scope == "account" and auth is None) or (
-        scope == "signed_out" and (auth is not None or "authorization" in request.headers)
+    # Legacy reports lack durable local account invalidation. Old tasks reject
+    # the updated scopes before capture, so updated clients can retry during rollout.
+    if scope in ("account", "signed_out"):
+        return Response(status_code=410)
+    if (scope == "account_consent_v2" and auth is None) or (
+        scope == "signed_out_consent_v2" and (auth is not None or "authorization" in request.headers)
     ):
         return Response(status_code=503)
     distinct_id = auth.user_id if auth else str(uuid.uuid5(spark_events.NS, f"windows_crash_guest:{install_id}"))

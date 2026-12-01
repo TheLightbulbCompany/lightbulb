@@ -886,7 +886,7 @@ async def send_crash(who=None, **extra):
         "platform": "windows",
         "appVersion": "2.1.1",
         "crashVersion": "2.1.0",
-        "scope": "account",
+        "scope": "account_consent_v2",
         "attempt": 1,
         "dump": SENTENCE,
     } | extra
@@ -912,7 +912,7 @@ async def test_durable_windows_crash_acknowledges_capture_and_deduplicates_repla
     assert accepted[0]["day"].isoformat() == "2026-11-30"
     assert accepted[0]["properties"]["app_version"] == "2.1.0"
     assert "dump" not in accepted[0]["properties"]
-    assert (await send_crash(scope="signed_out", crashVersion=None)).status_code == 202
+    assert (await send_crash(scope="signed_out_consent_v2", crashVersion=None)).status_code == 202
     assert accepted[2]["distinct_id"] not in (INSTALL, "user_a")
     assert "app_version" not in accepted[2]["properties"]
     outcome = "drop"
@@ -933,8 +933,10 @@ async def test_durable_crash_discards_prior_withdrawal_and_retries_auth_or_priva
     # A former withdrawal followed by re-enabling leaves a newer choice even though off is gone.
     ddb.put_item(Item={"user_id": "user_a", "os_analytics_withdrawn_at": 1_800_000_000_000_000_000})
     assert (await send_crash(A)).status_code == 410
+    assert (await send_crash(A, scope="account")).status_code == 410
+    assert (await send_crash(scope="signed_out")).status_code == 410
     assert (await send_crash()).status_code == 503
-    assert (await send_crash(A, scope="signed_out")).status_code == 503
+    assert (await send_crash(A, scope="signed_out_consent_v2")).status_code == 503
     ddb.delete_item(Key={"user_id": "user_a"})
     assert (await send_crash(A)).status_code == 410
     monkeypatch.setattr(spark_store, "_row", failed_read)
@@ -950,7 +952,8 @@ async def test_legacy_crash_events_keep_204_and_unscoped_pending_formats_are_dis
     assert len(ph.named("problem_raised")) == 1
 
 
-async def test_durable_crash_retries_until_delayed_consent_enable_has_landed(ddb, monkeypatch):
+@pytest.mark.parametrize("old_task", [True, False])
+async def test_durable_crash_discards_during_withdrawal_and_after_delayed_enable(ddb, monkeypatch, old_task):
     from core.voice import os_voice
 
     async def capture(**kwargs):
@@ -959,12 +962,22 @@ async def test_durable_crash_retries_until_delayed_consent_enable_has_landed(ddb
     monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
     crashed_at = int(datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc).timestamp() * 1000)
     ddb.put_item(Item={"user_id": "user_a"})
-    await os_voice._set_opt_out("user_a", True, (crashed_at - 1) * 1_000_000)
+    await os_voice._set_opt_out("user_a", (crashed_at - 1) * 1_000_000)
     report = {"crashedAt": crashed_at, "crashId": str(uuid.uuid4())}
-    assert (await send_crash(A, **report)).status_code == 503
-    await os_voice.clear_opt_out("user_a", (crashed_at + 1) * 1_000_000)
-    assert (await send_crash(A, **report)).status_code == 202
+    assert (await send_crash(A, **report)).status_code == 410
+    enabled_at = (crashed_at + 1) * 1_000_000
+    if old_task:
+        ddb.update_item(
+            Key={"user_id": "user_a"},
+            UpdateExpression="SET os_analytics_at = :at REMOVE os_analytics_off, os_analytics_withdrawn_at",
+            ExpressionAttributeValues={":at": enabled_at},
+        )
+    else:
+        await os_voice.clear_opt_out("user_a", enabled_at)
+    assert (await send_crash(A, **report)).status_code == 410
     assert (await send_crash(A, crashedAt=crashed_at - 1)).status_code == 410
+    assert (await send_crash(A, crashedAt=crashed_at + 1)).status_code == 410
+    assert (await send_crash(A, crashedAt=crashed_at + 2)).status_code == 202
 
 
 async def test_consent_enable_preserves_existing_withdrawal_time(ddb, monkeypatch):
@@ -974,6 +987,34 @@ async def test_consent_enable_preserves_existing_withdrawal_time(ddb, monkeypatc
         pytest.fail("the report predates the withdrawal")
 
     monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
-    ddb.put_item(Item={"user_id": "user_a", "os_analytics_off": True, "os_analytics_at": 1_800_000_000_000_000_000})
+    ddb.put_item(
+        Item={
+            "user_id": "user_a",
+            "os_analytics_off": True,
+            "os_analytics_at": 1_800_000_000_000_000_000,
+            "os_analytics_withdrawn_at": 1_700_000_000_000_000_000,
+        }
+    )
     await os_voice.clear_opt_out("user_a", 1_800_000_001_000_000_000)
+    assert ddb.get_item(Key={"user_id": "user_a"})["Item"]["os_analytics_withdrawn_at"] == 1_800_000_000_000_000_000
     assert (await send_crash(A)).status_code == 410
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_windows_consent_ack_requires_a_successful_write(ph, ddb, monkeypatch, on):
+    from botocore.exceptions import ClientError
+
+    async def throttled(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "UpdateItem")
+
+    ddb.put_item(Item={"user_id": "user_a"})
+    with monkeypatch.context() as m:
+        m.setattr(os_voice, "run_in_thread", throttled)
+        res = await send("analytics_optout_set", {"on": on}, A, platform="windows")
+        assert res.status_code == 503
+        assert "spark-consent-ack" not in res.headers
+    res = await send("analytics_optout_set", {"on": on}, A, platform="windows")
+    assert res.status_code == 204
+    assert res.headers["spark-consent-ack"] == "1"
+    assert bool(ddb.get_item(Key={"user_id": "user_a"})["Item"].get("os_analytics_off")) is not on
+    await _settle()

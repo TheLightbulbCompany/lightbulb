@@ -31,7 +31,7 @@ from typing import Any, NamedTuple
 from core.config import settings
 from core.services import posthog_admin
 from core.services.ops import envelope as env
-from core.services.ops import spark_accounts, spark_growth, spark_money, spark_quality, spark_usage
+from core.services.ops import spark_accounts, spark_check_report, spark_growth, spark_money, spark_quality, spark_usage
 from core.services.ops.growth import _hogql_filter, _monday, _parse_ts, _utc_date, _weeks
 
 WEEKS = 12
@@ -812,15 +812,17 @@ async def _money_sources(now: datetime, deadline: float):
 
 
 async def _refresh_payload(include_team: bool, days: int, now: datetime, deadline: float) -> _Payload:
-    (posthog, account_batch), (stripe, costs) = await asyncio.gather(
-        _metrics_sources(include_team, now, deadline), _money_sources(now, deadline)
+    (posthog, account_batch), (stripe, costs), checks = await asyncio.gather(
+        _metrics_sources(include_team, now, deadline), _money_sources(now, deadline), spark_check_report.latest(now)
     )
+    checks_only = {"checks_only": True, "checks": checks} if checks is not None else None
+    fallback_state = env.PARTIAL if checks_only is not None else env.UNAVAILABLE
     if posthog is None:
-        return None, env.UNAVAILABLE, [{"domain": "dynamodb:accounts", "reason": account_batch.error}]
+        return checks_only, fallback_state, [{"domain": "dynamodb:accounts", "reason": account_batch.error}]
 
     results = posthog.results
     if all(r["stubbed"] for r in results.values()) and stripe is None and costs is None:
-        return None, env.UNAVAILABLE, [{"domain": "posthog", "reason": "not configured"}]
+        return checks_only, fallback_state, [{"domain": "posthog", "reason": "not configured"}]
 
     if stripe is not None and not include_team:
         hashes = spark_accounts.historical_test_id_hashes()
@@ -915,9 +917,14 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
     computed = [stamp for r in results.values() if (stamp := _computed_at(r)) is not None]
     if computed:  # the oldest of PostHog's computations, not the time of this request
         data["generated_at"] = min(computed).isoformat()
+    if checks is not None:
+        data["checks"] = checks
     data["unavailable"] = sorted(unavailable)
     state = env.PARTIAL if errors else env.OK
     expires = min(account_batch.expires, posthog.expires, time.monotonic() + (FAIL_TTL_S if errors else OK_TTL_S))
+    if checks and checks["ran_at"] and not checks["stale"]:
+        stale_at = datetime.fromisoformat(checks["ran_at"]) + spark_check_report.FRESH_FOR
+        expires = min(expires, time.monotonic() + (stale_at - datetime.now(timezone.utc)).total_seconds())
     payload = (data, state, errors)
     _cache[include_team, days] = (expires, payload)
     return payload

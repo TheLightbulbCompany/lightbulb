@@ -1,17 +1,20 @@
 """Spark admin metrics: derive() over canned HogQL rows, compute() with posthog_admin.endpoint mocked."""
 
 import asyncio
+import io
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 os.environ.setdefault("CLERK_ISSUER", "https://test.clerk.accounts.dev")
 
+from core.observability import spark_store  # noqa: E402
 from core.services.ops import spark_metrics as sm  # noqa: E402
 
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)  # Tuesday; current week = 2026-11-23 (partial)
@@ -34,6 +37,9 @@ def _no_cache(monkeypatch):
     sm._posthog_cache.clear()
     monkeypatch.setattr(sm, "_account_cache", None)
     monkeypatch.setattr(sm.spark_accounts, "account_rows", AsyncMock(return_value=[]))
+    s3 = Mock()
+    s3.get_paginator.return_value.paginate.return_value = []
+    monkeypatch.setattr(spark_store, "_client", lambda: s3)
     yield
     sm._cache.clear()
     sm._posthog_cache.clear()
@@ -1168,3 +1174,68 @@ async def test_refresh_omits_retired_dashboard_queries_and_payload():
         data, state, _ = await sm.compute()
     assert state == "ok"
     assert not {"setup", "trials", "success", "funnel", "channels", "time_to_first_task", "heard_from"} & data.keys()
+
+
+@pytest.mark.parametrize("age, stale", [(35.9, False), (36.1, True)])
+@pytest.mark.asyncio
+async def test_compute_keeps_latest_nightly_report_when_metrics_are_unconfigured(monkeypatch, age, stale):
+    ran_at = datetime.now(timezone.utc) - timedelta(hours=age)
+    day = (ran_at.date() - timedelta(days=1)).isoformat()
+    key = f"data/checks/{day}.json"
+    report = {
+        "day": day,
+        "ran_at": ran_at.isoformat(),
+        "checks": [
+            {
+                "name": "Voice cost yesterday",
+                "ours": 3.7,
+                "theirs": 4.1,
+                "diff": -0.4,
+                "ok": False,
+                "detail": "source data must stay private",
+                "raw_rows": ["private"],
+            }
+        ],
+    }
+    report["checks"].extend(
+        {"name": name, "ours": 0, "theirs": 0, "ok": True}
+        for name in ("Paying people", "Revenue yesterday", "Outside accounts")
+    )
+    report["checks"].append(
+        {
+            "name": "Voice seconds",
+            "ours": 300,
+            "theirs": None,
+            "ok": None,
+            "detail": "PostHog voice seconds unavailable",
+        }
+    )
+    report["checks"].append(
+        {
+            "name": "Dev leak",
+            "ours": 4,
+            "theirs": 0,
+            "ok": False,
+            "detail": "Shared PostHog project contains 3 Spark events tagged outside prod and 1 with no environment.",
+        }
+    )
+    s3 = Mock()
+    s3.get_paginator.return_value.paginate.return_value = [
+        {"Contents": [{"Key": "data/checks/2026-01-01.json"}]},
+        {"Contents": [{"Key": key}, {"Key": "data/checks/debug.txt"}]},
+    ]
+    s3.get_object.return_value = {"Body": io.BytesIO(json.dumps(report).encode())}
+    monkeypatch.setattr(spark_store.settings, "ENVIRONMENT", "prod")
+    monkeypatch.setattr(spark_store, "_client", lambda: s3)
+    stub = {"columns": [], "results": [], "stubbed": True, "error": None}
+    with patch("core.services.posthog_admin.endpoint", AsyncMock(return_value=stub)):
+        data, state, _ = await sm.compute()
+    assert state == "partial"
+    assert data["checks"]["stale"] is stale
+    assert data["checks"]["ran_at"] == report["ran_at"]
+    assert data["checks"]["checks"][:1] == [{"name": "Voice cost yesterday", "ours": 3.7, "theirs": 4.1, "ok": False}]
+    assert data["checks"]["checks"][-2]["explanation"] == "PostHog voice seconds unavailable"
+    assert data["checks"]["checks"][-1]["explanation"] == (
+        "Shared PostHog project contains 3 Spark events tagged outside prod and 1 with no environment."
+    )
+    s3.get_object.assert_called_once_with(Bucket="lightbulb-prod-spark-store", Key=key)

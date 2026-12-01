@@ -159,7 +159,31 @@ export type GrowthData = {
   time_to_first_task?: ({ bucket: string } & Kn)[] | null;
 };
 
+export type NightlyCheckName =
+  | "Paying people"
+  | "Revenue yesterday"
+  | "Voice cost yesterday"
+  | "Voice seconds"
+  | "Outside accounts"
+  | "Dev leak";
+
+export type NightlyChecks = {
+  stale: boolean;
+  unavailable?: boolean;
+  ran_at: string | null;
+  checks: {
+    name: NightlyCheckName;
+    ours: number | null;
+    theirs: number | null;
+    ok: boolean | null;
+    explanation?: string;
+  }[];
+};
+
+type SparkChecksOnly = { checks_only: true; checks: NightlyChecks };
+
 export interface SparkData {
+  checks?: NightlyChecks;
   growth?: GrowthData;
   quality?: SparkQuality;
   overview?: Overview | null;
@@ -213,8 +237,8 @@ export interface SparkData {
 
 export type SparkCount = { key: string; count: number };
 
-export async function getSpark(token: string, days: SparkDays, team: boolean): Promise<OpsEnvelope<SparkData | null> | null> {
-  return adminFetch<OpsEnvelope<SparkData | null>>(token, `/ops/spark?days=${days}&team=${team ? 1 : 0}`);
+export async function getSpark(token: string, days: SparkDays, team: boolean): Promise<OpsEnvelope<SparkData | SparkChecksOnly | null> | null> {
+  return adminFetch<OpsEnvelope<SparkData | SparkChecksOnly | null>>(token, `/ops/spark?days=${days}&team=${team ? 1 : 0}`);
 }
 
 export type Account = {

@@ -294,3 +294,58 @@ describe("Spark People page", () => {
     expect(screen.getByText("No task traces read for this UTC upload day.")).toBeInTheDocument();
   });
 });
+
+describe("nightly Spark data checks", () => {
+  const ran_at = "2026-11-30T07:00:00Z";
+  const voice = { name: "Voice cost yesterday", ours: 3.7, theirs: 4.1 };
+  const response = (report: unknown) => ({
+    data: { checks_only: true, checks: report },
+    source_state: "partial",
+    errors: [{ domain: "dynamodb:accounts", reason: "timeout" }],
+  });
+
+  it("shows a header warning and the comparison in Overview even when metrics could not load", async () => {
+    getSpark.mockResolvedValue(response({ ran_at, stale: false, checks: [{ ...voice, ok: false, detail: "raw source rows" }] }));
+    render(await AdminSparkPage());
+    expect(screen.getByRole("link", { name: "Nightly data checks need attention" })).toBeTruthy();
+    expect(screen.getByText("Needs attention")).toBeTruthy();
+    expect(screen.getByText("Voice cost: OpenAI $4.10, ours $3.70 (10% apart)")).toBeTruthy();
+    expect(screen.queryByText("raw source rows")).toBeNull();
+  });
+
+  it("reports a stale run with its time instead of reading it as a current mismatch", async () => {
+    getSpark.mockResolvedValue(response({ ran_at, stale: true, checks: [{ ...voice, ok: false }] }));
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
+    expect(screen.getByText("Data checks")).toBeTruthy();
+    const status = screen.getByText(/The nightly check hasn't run since/);
+    expect(within(status).getByRole("time").getAttribute("datetime")).toBe(ran_at);
+    expect(screen.queryByText(/apart/)).toBeNull();
+  });
+
+  it("confirms the last successful check with a time in the browser's time zone", async () => {
+    getSpark.mockResolvedValue(response({ ran_at, stale: false, checks: [{ ...voice, ours: 4.1, ok: true }] }));
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
+    const status = screen.getByText(/All numbers match \(checked/);
+    const local = new Date(ran_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    expect(within(status).getByText(local).getAttribute("datetime")).toBe(ran_at);
+    expect(screen.queryByRole("link", { name: "Nightly data checks need attention" })).toBeNull();
+  });
+
+  it("explains why voice billing could not be reconciled", async () => {
+    const explanation = "OpenAI Costs API bucket unavailable. 2 voice closes lacked pricing from reported GPT-Live usage.";
+    getSpark.mockResolvedValue(response({ ran_at, stale: false, checks: [{ ...voice, ok: null, explanation }] }));
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
+    expect(screen.getByText(explanation)).toBeTruthy();
+  });
+
+  it.each([
+    [{ ran_at: null, stale: true, checks: [] }, "The nightly check hasn't run yet."],
+    [{ ran_at: null, stale: true, checks: [], unavailable: true }, "The nightly check result is unavailable."],
+    [{ ran_at, stale: false, checks: [{ ...voice, ok: null }] }, "Voice cost: comparison unavailable."],
+  ])("distinguishes incomplete check states", async (report, copy) => {
+    getSpark.mockResolvedValue(response(report));
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
+    expect(screen.getByText(copy)).toBeTruthy();
+    expect(screen.queryByText(/All numbers match/)).toBeNull();
+  });
+});

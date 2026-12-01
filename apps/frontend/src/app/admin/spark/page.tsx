@@ -7,6 +7,7 @@ import { getSpark, getSparkPerson, getSparkTools, getSparkTraces } from "../_lib
 import { Growth } from "./growth";
 import { Header, type SparkTab } from "./header";
 import { Money } from "./money";
+import { checksNeedAttention, NightlyCheckMessages } from "./nightly-checks";
 import { Overview } from "./overview";
 import { People, ToolUsage } from "./people";
 import { Quality } from "./quality";
@@ -51,6 +52,7 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
       token && user ? getSparkPerson(token, user, before, team) : null,
       token && user ? getSparkTraces(token, user, day, selected, team, exactUpload) : null,
     ]);
+    // Person and trace history loads independently of the aggregate metrics and nightly report.
     return (
       <div className="space-y-6">
         <Header tab={tab} days={days} team={team} peopleQuery={{ user, day, task: selected, before, exact_upload: exactUpload ? "1" : undefined }} />
@@ -63,19 +65,23 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
     token ? getSpark(token, days, team) : null,
     token && tab === "usage" ? getSparkTools(token, team) : null,
   ]);
-  const data = env?.data;
+  const payload = env?.data;
+  const checks = payload?.checks;
+  const checksWarning = checksNeedAttention(checks);
+  const data = payload && !("checks_only" in payload) ? payload : null;
   const off = data?.unavailable ?? [];
+  const notices = off.includes("overview") ? [] : data?.overview?.attention ?? [];
 
   return (
     <div className="space-y-6">
-      <Header tab={tab} days={days} team={team} generatedAt={data?.generated_at} activityThrough={data?.activity_through} />
+      <Header tab={tab} days={days} team={team} generatedAt={data?.generated_at} activityThrough={data?.activity_through} checksWarning={checksWarning} />
 
       {!env || env.source_state !== "ok" ? (
         <ErrorBanner
           error={
             !env
               ? "Spark metrics read failed — nothing below is trustworthy."
-              : `${env.source_state}: ${env.errors.map((e) => `${e.domain}: ${e.reason}`).join("; ") || "no detail"}.${data ? "" : " No figures are shown."}`
+              : `${env.source_state}: ${env.errors.map((e) => `${e.domain}: ${e.reason}`).join("; ") || "no detail"}.${payload ? "" : " No figures are shown."}`
           }
         />
       ) : null}
@@ -84,10 +90,19 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
         <p className="text-sm text-destructive">The install list reached 5,000 entries. Some older installs are missing from these metrics.</p>
       ) : null}
 
-      {data && tab === "overview" ? (
-        <Section title="Overview" keys={["overview"]} off={data.overview ? off : ["overview"]}>
-          {data.overview ? <Overview data={data.overview} /> : null}
+      {payload && tab === "overview" ? (
+        <Section title="Overview" keys={["overview"]} off={data?.overview ? off : ["overview"]}>
+          {data?.overview ? <Overview data={data.overview} /> : null}
         </Section>
+      ) : null}
+
+      {tab === "overview" && (notices.length || checksWarning) ? (
+        <Card title="Needs attention">
+          <ul className="list-disc space-y-1 pl-5 text-sm">
+            {notices.map((notice, index) => <li key={index}>{notice}</li>)}
+            {checksWarning && checks ? <NightlyCheckMessages report={checks} /> : null}
+          </ul>
+        </Card>
       ) : null}
 
       {data && tab === "growth" ? (
@@ -118,14 +133,24 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
         </>
       ) : null}
 
-      {data && tab === "money" ? (
-        data.money?.tiles ? (
+      {payload && tab === "money" ? (
+        data?.money?.tiles ? (
           <Money data={data.money} days={days} team={team} />
         ) : (
           <Card title="Money">
             <p className="text-sm text-muted-foreground">Money metrics are unavailable.</p>
           </Card>
         )
+      ) : null}
+
+      {tab === "money" && checks ? (
+        <section id="data-checks" aria-label="Nightly data checks">
+          <Card title="Data checks">
+            <ul className="space-y-1 text-sm">
+              <NightlyCheckMessages report={checks} />
+            </ul>
+          </Card>
+        </section>
       ) : null}
 
       {data && tab === "quality" ? (

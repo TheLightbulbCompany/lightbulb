@@ -167,28 +167,43 @@ def test_spark_payment_events_allow_only_payment_properties(monkeypatch):
 async def test_crash_capture_requires_a_posthog_ingestion_ack(monkeypatch):
     monkeypatch.setattr(product_analytics.settings, "POSTHOG_PROJECT_WRITE_KEY", "test-write-token")
     monkeypatch.setattr(product_analytics.settings, "POSTHOG_HOST", "https://us.posthog.com")
-    responses = iter([503, 200])
+    event_uuid = "cb24e07c-8519-529a-b041-80a90fa9a7cf"
+    responses = iter(
+        [
+            httpx.Response(503),
+            httpx.Response(200),
+            httpx.Response(200, json={"results": {event_uuid: {"result": "drop"}}}),
+            httpx.Response(200, json={"results": {"other": {"result": "ok"}}}),
+            httpx.Response(200, json={"results": {event_uuid: {"result": "retry"}}}),
+            httpx.Response(200, json={"results": {event_uuid: {"result": "ok"}}}),
+        ]
+    )
     requests = []
 
     def ingest(request):
-        assert str(request.url) == "https://us.i.posthog.com/batch/"
+        assert str(request.url) == "https://us.i.posthog.com/i/v1/analytics/events"
+        assert request.headers["PostHog-Sdk-Info"] == "spark-backend/1.0"
+        assert request.headers["PostHog-Attempt"] == str(len(requests) + 1)
+        assert request.headers["PostHog-Request-Id"] != event_uuid
+        assert request.headers["PostHog-Request-Timestamp"]
         requests.append(json.loads(request.content)["batch"])
-        return httpx.Response(next(responses))
+        return next(responses)
 
     async_client = httpx.AsyncClient
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda **opts: async_client(transport=httpx.MockTransport(ingest), **opts)
     )
     values = {
-        "install_id": "anon-install",
-        "event_uuid": "cb24e07c-8519-529a-b041-80a90fa9a7cf",
+        "distinct_id": "anon-install",
+        "event_uuid": event_uuid,
         "properties": {"kind": "crash"},
         "day": date(2026, 11, 30),
     }
-    assert not await product_analytics.capture_durable_crash(**values)
-    assert await product_analytics.capture_durable_crash(**values)
-    first, second = requests
-    assert first == second
+    for attempt in range(1, 6):
+        assert not await product_analytics.capture_durable_crash(**values, attempt=attempt)
+    assert await product_analytics.capture_durable_crash(**values, attempt=6)
+    first = requests[0]
+    assert all(batch == first for batch in requests)
     assert first[0]["distinct_id"] == "anon-install"
-    assert first[0]["timestamp"] == "2026-11-30T00:00:00+00:00"
+    assert first[0]["timestamp"] == "2026-11-30T00:00:00.000+00:00"
     assert first[0]["uuid"] == values["event_uuid"]

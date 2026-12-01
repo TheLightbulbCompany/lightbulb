@@ -878,44 +878,71 @@ async def test_redelivered_user_created_after_user_deleted_does_not_restore_the_
     assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
 
 
+async def send_crash(who=None, **extra):
+    payload = {
+        "installId": INSTALL,
+        "crashId": str(uuid.uuid4()),
+        "crashedAt": int(datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc).timestamp() * 1000),
+        "platform": "windows",
+        "appVersion": "2.1.1",
+        "crashVersion": "2.1.0",
+        "scope": "account",
+        "attempt": 1,
+        "dump": SENTENCE,
+    } | extra
+    return await req("POST", "/os/crash", who, payload)
+
+
 async def test_durable_windows_crash_acknowledges_capture_and_deduplicates_replay(ph, ddb, monkeypatch):
     accepted = []
     capture_ok = False
+    report = {"crashId": str(uuid.uuid4())}
 
     async def capture(**kwargs):
         accepted.append(kwargs)
         return capture_ok
 
     monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
-    report = {
-        "crashId": str(uuid.uuid4()),
-        "crashDay": datetime.now(timezone.utc).date().isoformat(),
-        "platform": "windows",
-    }
-    props = {"kind": "crash", "dump": SENTENCE}
-    assert (await send("problem_raised", props, **report)).status_code == 503
+    ddb.put_item(Item={"user_id": "user_a"})
+    assert (await send_crash(A, **report)).status_code == 503
     capture_ok = True
-    assert (await send("problem_raised", props, A, **report)).status_code == 202
+    assert (await send_crash(A, **report)).status_code == 202
     assert accepted[0] == accepted[1]
-    assert accepted[0]["install_id"] == INSTALL
-    assert accepted[0]["properties"]["kind"] == "crash"
+    assert accepted[0]["distinct_id"] == "user_a"
+    assert accepted[0]["day"].isoformat() == "2026-11-30"
+    assert accepted[0]["properties"]["app_version"] == "2.1.0"
     assert "dump" not in accepted[0]["properties"]
+    assert (await send_crash(scope="signed_out", crashVersion=None)).status_code == 202
+    assert accepted[2]["distinct_id"] not in (INSTALL, "user_a")
+    assert "app_version" not in accepted[2]["properties"]
     assert ph.named("problem_raised") == []
 
 
-async def test_durable_crash_retries_a_failed_privacy_read_without_uploading(ph, ddb, monkeypatch):
+async def test_durable_crash_discards_prior_withdrawal_and_retries_auth_or_privacy_outages(ph, ddb, monkeypatch):
     from core.observability import spark_store
 
     async def failed_read(_):
         return None
 
-    report = {
-        "crashId": str(uuid.uuid4()),
-        "crashDay": datetime.now(timezone.utc).date().isoformat(),
-        "platform": "windows",
-    }
-    ddb.put_item(Item={"user_id": "user_a", "os_analytics_off": True})
-    assert (await send("problem_raised", {"kind": "crash"}, A, **report)).status_code == 202
+    async def unexpected_capture(**kwargs):
+        pytest.fail("report crossed its auth or consent boundary")
+
+    monkeypatch.setattr(product_analytics, "capture_durable_crash", unexpected_capture)
+    # A former withdrawal followed by re-enabling leaves a newer choice even though off is gone.
+    ddb.put_item(Item={"user_id": "user_a", "os_analytics_at": 1_800_000_000_000_000_000})
+    assert (await send_crash(A)).status_code == 410
+    assert (await send_crash()).status_code == 503
+    assert (await send_crash(A, scope="signed_out")).status_code == 503
+    ddb.delete_item(Key={"user_id": "user_a"})
+    assert (await send_crash(A)).status_code == 410
     monkeypatch.setattr(spark_store, "_row", failed_read)
-    assert (await send("problem_raised", {"kind": "crash"}, A, **report)).status_code == 503
+    assert (await send_crash(A)).status_code == 503
     assert not ph.captures
+
+
+async def test_legacy_crash_events_keep_204_and_unscoped_pending_formats_are_discarded(ph, ddb):
+    assert (await send("problem_raised", {"kind": "crash"}, platform="windows")).status_code == 204
+    assert (
+        await send("problem_raised", {"kind": "crash"}, platform="windows", crashId=str(uuid.uuid4()))
+    ).status_code == 204
+    assert len(ph.named("problem_raised")) == 1

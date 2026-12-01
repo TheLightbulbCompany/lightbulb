@@ -1028,15 +1028,13 @@ async def _metrics_sources(include_team: bool, now: datetime, deadline: float):
     return posthog, account_batch
 
 
-async def _money_sources(now: datetime, deadline: float, include_team: bool):
+async def _money_sources(now: datetime, deadline: float):
     async def read(call):
         try:
             return await asyncio.wait_for(call, max(0.0, deadline - time.monotonic()))
         except asyncio.TimeoutError:
             return None
 
-    if not include_team:
-        return await read(spark_money.stripe_facts(now)), None
     start = datetime.combine(spark_money.source_start(now), datetime.min.time(), timezone.utc)
     return await asyncio.gather(
         read(spark_money.stripe_facts(now)),
@@ -1046,7 +1044,7 @@ async def _money_sources(now: datetime, deadline: float, include_team: bool):
 
 async def _refresh_payload(include_team: bool, days: int, now: datetime, deadline: float) -> _Payload:
     (posthog, account_batch), (stripe, costs) = await asyncio.gather(
-        _metrics_sources(include_team, now, deadline), _money_sources(now, deadline, include_team)
+        _metrics_sources(include_team, now, deadline), _money_sources(now, deadline)
     )
     if posthog is None:
         return None, env.UNAVAILABLE, [{"domain": "dynamodb:accounts", "reason": account_batch.error}]
@@ -1071,7 +1069,7 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
     unavailable = {k for n in failures for k in QUERY_KEYS[n]}
     if stripe is None and settings.STRIPE_SECRET_KEY:
         errors.append({"domain": "stripe", "reason": "read unavailable"})
-    if include_team and costs is None and settings.OPENAI_LIVE_PROJECT_ID and settings.OPENAI_LIVE_VOICE_LINE_ITEMS:
+    if costs is None and settings.OPENAI_LIVE_PROJECT_ID and settings.OPENAI_LIVE_VOICE_LINE_ITEMS:
         errors.append({"domain": "openai:costs", "reason": "read unavailable"})
     accounts, account_error = None, account_batch.error
     if account_batch.rows is not None:

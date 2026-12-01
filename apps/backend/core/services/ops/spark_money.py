@@ -44,13 +44,18 @@ def _difference(revenue, cost):
     return round(revenue - cost, 6) if revenue is not None and cost is not None else None
 
 
-def _check(name, ours, theirs, tolerance=0):
-    ok = None
-    if ours is not None and theirs is not None:
-        difference = abs(ours - theirs)
-        threshold = abs(theirs) * tolerance
-        ok = difference <= threshold or math.isclose(difference, threshold)
-    return {"name": name, "ours": ours, "theirs": theirs, "ok": ok}
+def _project_cost(by_day, lo, hi):
+    expected = (date.fromisoformat(hi) - date.fromisoformat(lo)).days
+    reported = [usd for day, usd in by_day.items() if lo <= day < hi] if by_day is not None else None
+    return {
+        "reported_usd": round(sum(reported), 6) if reported else None,
+        "reported_days": len(reported) if reported is not None else None,
+        "expected_days": expected,
+    }
+
+
+def _complete_cost(report):
+    return report["reported_usd"] if report["reported_days"] == report["expected_days"] else None
 
 
 def money(
@@ -63,7 +68,7 @@ def money(
     start = (today - timedelta(days=days - 1)).isoformat()
     prev = (today - timedelta(days=2 * days - 1)).isoformat()
     stamp = int(now.timestamp())
-    paid_by_day, refunds_by_day, voice_by_day, costs_by_day = (defaultdict(float) for _ in range(4))
+    paid_by_day, refunds_by_day, voice_by_day = (defaultdict(float) for _ in range(3))
     paid_by_user, refund_by_user, seconds_by_user, voice_by_user = (defaultdict(float) for _ in range(4))
     estimates, estimated_days = set(), set()
     account_by_user = {row["user_id"]: row for row in accounts or ()}
@@ -109,8 +114,7 @@ def money(
             if priced != "usage":
                 estimates.add(user)
 
-    for cost in costs or ():
-        costs_by_day[cost["day"]] += cost["usd"]
+    costs_by_day = {cost["day"]: cost["usd"] for cost in costs} if costs is not None else None
 
     def total(buckets, lo, hi):
         return round(sum(value for day, value in buckets.items() if lo <= day < hi), 6)
@@ -119,37 +123,23 @@ def money(
         refunds = total(refunds_by_day, lo, hi) if stripe is not None else None
         paid = total(paid_by_day, lo, hi) if stripe is not None else None
         voice = total(voice_by_day, lo, hi) if voice_rows is not None else None
-        billed = total(costs_by_day, lo, hi) if costs is not None and include_team else None
-        return _difference(paid, refunds), refunds, voice, billed
+        return _difference(paid, refunds), refunds, voice
 
-    revenue, refunds, session_cost, billed_cost = flows(start, end)
-    prev_revenue, prev_refunds, prev_session_cost, prev_billed = flows(prev, start)
+    revenue, refunds, session_cost = flows(start, end)
+    prev_revenue, prev_refunds, prev_session_cost = flows(prev, start)
+    project = _project_cost(costs_by_day, start, end)
+    billed_cost = _complete_cost(project)
+    prev_billed = _complete_cost(_project_cost(costs_by_day, prev, start))
+    session_estimate = any(in_range(day) for day in estimated_days)
     # Project totals cannot identify team members. The filtered scope uses its own sessions.
     cost = billed_cost if include_team else session_cost
     prev_cost = prev_billed if include_team else prev_session_cost
-    active, prev_active = None, None
-    if stripe is not None:
-        active = [row for row in stripe.subscriptions if row["status"] in LIVE]
-        cutoff = int(datetime.fromisoformat(start).replace(tzinfo=UTC).timestamp())
-        # Stripe's current objects cannot prove whether now-inactive subscriptions were
-        # paying then. Flag the historical snapshot when a potentially live state is ambiguous.
-        prev_active = [row for row in active if row["started"] < cutoff]
-
-        def ended_at(row):
-            return row.get("ended_at", row["canceled_at"])
-
-        if any(
-            row["started"] < cutoff and row["status"] not in LIVE and (ended_at(row) is None or ended_at(row) >= cutoff)
-            for row in stripe.subscriptions
-        ):
-            prev_active = None
-
-    def mrr(subscriptions):
-        return (
-            round(sum(row.get("monthly_usd", settings.SPARK_PRICE_USD) for row in subscriptions), 6)
-            if subscriptions is not None
-            else None
-        )
+    active = [row for row in stripe.subscriptions if row["status"] in LIVE] if stripe is not None else None
+    mrr = (
+        round(sum(row.get("monthly_usd", settings.SPARK_PRICE_USD) for row in active), 6)
+        if active is not None
+        else None
+    )
 
     monthly = []
     for offset in range(3, -1, -1):  # A 90-day range can touch four calendar months.
@@ -158,7 +148,8 @@ def money(
         if hi <= start:
             continue
         lo, hi = max(lo, start), min(hi, end)
-        net, refund, voice, billed = flows(lo, hi)
+        net, refund, voice = flows(lo, hi)
+        billed = _complete_cost(_project_cost(costs_by_day, lo, hi)) if include_team else None
         monthly.append(
             {
                 "month": lo[:7],
@@ -194,17 +185,31 @@ def money(
         if row["trial_ends"] is not None and row["trial_ends"] <= stamp and in_range(_day(row["trial_ends"]))
     ]
     paying = len(active) if active is not None else None
+    account_paying = sum(row["paying"] for row in accounts) if accounts is not None else None
+    reason = "team_excluded"
+    if include_team:
+        if billed_cost is None:
+            reason = "billing_incomplete"
+        elif session_cost is None:
+            reason = "sessions_unavailable"
+        else:
+            # Team inclusion aligns actor scope. Opted-out and missing telemetry still prevent
+            # proving that tracked sessions cover all usage charged to the project.
+            reason = "coverage_unverified"
     return {
         "tiles": {
-            "mrr": _tile(mrr(active), mrr(prev_active)),
+            # Current Stripe objects cannot establish what was active at the comparison cutoff.
+            "mrr": _tile(mrr, None),
             "revenue": _tile(revenue, prev_revenue),
             "refunds": _tile(refunds, prev_refunds),
-            "paying": _tile(paying, len(prev_active) if prev_active is not None else None),
+            "paying": _tile(paying, None),
             "voice_cost": _tile(cost, prev_cost),
             "margin": _tile(_difference(revenue, cost), _difference(prev_revenue, prev_cost)),
         },
         "voice_cost_source": ("openai" if include_team else "sessions") if cost is not None else None,
-        "voice_cost_estimate": not include_team and any(in_range(day) for day in estimated_days),
+        "voice_cost_estimate": not include_team and session_estimate,
+        "voice_cost_prev_estimate": not include_team and any(prev <= day < start for day in estimated_days),
+        "openai_project": project,
         "monthly": monthly,
         "per_user": per_user,
         "trial_to_paid": {
@@ -214,12 +219,21 @@ def money(
             "n": len(trials) if accounts is not None else None,
         },
         "checks": [
-            _check("OpenAI voice cost", session_cost, billed_cost, 0.05),
-            _check(
-                "Stripe live subscriptions",
-                sum(row["paying"] for row in accounts) if accounts is not None else None,
-                paying,
-            ),
+            {
+                "name": "OpenAI voice cost",
+                "scope": "live_project",
+                "reason": reason,
+                "ours": session_cost if include_team else None,
+                "theirs": billed_cost,
+                "estimate": session_estimate if include_team else False,
+                "ok": None,
+            },
+            {
+                "name": "Stripe live subscriptions",
+                "ours": account_paying,
+                "theirs": paying,
+                "ok": paying == account_paying if paying is not None and account_paying is not None else None,
+            },
         ],
     }
 
@@ -304,7 +318,6 @@ async def _read_stripe(now, key, spark_price):
                     "status": sub["status"],
                     "started": sub["start_date"],
                     "canceled_at": sub.get("canceled_at"),
-                    "ended_at": sub.get("ended_at"),
                     "monthly_usd": sum(_monthly_price(item) for item in spark_items),
                 }
             )

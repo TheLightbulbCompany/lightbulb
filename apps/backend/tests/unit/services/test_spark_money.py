@@ -14,6 +14,16 @@ def _at(day):
     return int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp())
 
 
+def _cost_days(end, days, amounts):
+    from datetime import timedelta
+
+    return [
+        {"day": day, "usd": amounts.get(day, 0)}
+        for offset in range(days - 1, -1, -1)
+        if (day := (end - timedelta(days=offset)).isoformat())
+    ]
+
+
 def test_money_uses_stripe_for_revenue_and_keeps_per_user_cost_estimates():
     facts = sm.StripeFacts(
         [
@@ -38,10 +48,11 @@ def test_money_uses_stripe_for_revenue_and_keeps_per_user_cost_estimates():
         ["person_a", "user_a", "", "2026-12-01", 120, 0.10, "usage"],
     ]
     result = sm.money(
-        facts, [{"day": "2026-11-30", "usd": 0.05}, {"day": "2026-12-01", "usd": 0.10}], voice, accounts, NOW, 7
+        facts, _cost_days(NOW.date(), 7, {"2026-11-30": 0.05, "2026-12-01": 0.10}), voice, accounts, NOW, 7
     )
     tiles = result["tiles"]
-    assert tiles["mrr"] == {"value": 40, "prev": 40}
+    assert tiles["mrr"] == {"value": 40, "prev": None}
+    assert tiles["paying"]["prev"] is None
     assert tiles["paying"]["value"] == 2
     assert tiles["revenue"] == {"value": 15, "prev": 0}
     assert tiles["refunds"]["value"] == 5
@@ -60,7 +71,9 @@ def test_money_uses_stripe_for_revenue_and_keeps_per_user_cost_estimates():
         "estimate": True,
     }
     assert result["trial_to_paid"] == {"k": 1, "n": 1}
-    assert all(check["ok"] for check in result["checks"])
+    assert result["checks"][0]["ok"] is None
+    assert result["checks"][0]["reason"] == "coverage_unverified"
+    assert result["checks"][1]["ok"] is True
 
 
 async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch):
@@ -203,15 +216,19 @@ async def test_openai_costs_paginates_only_verified_live_voice_lines(monkeypatch
 
 def test_failed_sources_stay_unavailable_but_successful_empty_reads_show_zero():
     empty = sm.StripeFacts([], [], [])
-    result = sm.money(empty, [], [], [], NOW, 7)
-    assert all(tile == {"value": 0, "prev": 0} for tile in result["tiles"].values())
+    result = sm.money(empty, _cost_days(NOW.date(), 14, {}), [], [], NOW, 7)
+    assert result["tiles"]["mrr"] == result["tiles"]["paying"] == {"value": 0, "prev": None}
+    assert all(
+        result["tiles"][key] == {"value": 0, "prev": 0} for key in ("revenue", "refunds", "voice_cost", "margin")
+    )
     result = sm.money(empty, None, [], [], NOW, 7)
     assert result["tiles"]["voice_cost"] == {"value": None, "prev": None}
     assert result["checks"][0]["ok"] is None
     assert result["tiles"]["revenue"]["value"] == 0
     result = sm.money(None, [], None, [], NOW, 7)
     assert result["tiles"]["revenue"]["value"] is None
-    assert result["tiles"]["voice_cost"]["value"] == 0
+    assert result["tiles"]["voice_cost"]["value"] is None
+    assert result["openai_project"] == {"reported_usd": None, "reported_days": 0, "expected_days": 7}
     assert result["checks"][0]["ok"] is None
 
 
@@ -270,7 +287,7 @@ async def test_show_team_changes_actor_scope_and_reconciliation(monkeypatch):
             )
         ),
     )
-    openai = AsyncMock(return_value=[{"day": today, "usd": 0.07}])
+    openai = AsyncMock(return_value=_cost_days(now.date(), 30, {today: 0.07}))
     monkeypatch.setattr(sm, "openai_costs", openai)
 
     default, _, _ = await spark_metrics.compute(days=7)
@@ -281,10 +298,22 @@ async def test_show_team_changes_actor_scope_and_reconciliation(monkeypatch):
     assert default["tiles"]["voice_cost"]["value"] == 0.05
     assert team["tiles"]["voice_cost"]["value"] == 0.07
     assert default["voice_cost_estimate"] is True
-    assert default["checks"][0]["ok"] is None and team["checks"][0]["ok"] is True
+    assert default["checks"][0] == {
+        "name": "OpenAI voice cost",
+        "scope": "live_project",
+        "reason": "team_excluded",
+        "ours": None,
+        "theirs": 0.07,
+        "estimate": False,
+        "ok": None,
+    }
+    assert team["checks"][0]["ours"] == 0.07
+    assert team["checks"][0]["ok"] is None
+    assert team["checks"][0]["reason"] == "coverage_unverified"
+    assert default["openai_project"] == {"reported_usd": 0.07, "reported_days": 7, "expected_days": 7}
     assert [user["email"] for user in default["per_user"]] == ["a@example.com"]
     assert all(payload["checks"][1]["ok"] is True for payload in (default, team))
-    openai.assert_awaited_once()
+    assert openai.await_count == 2
 
 
 async def test_failed_stripe_page_does_not_return_partial_or_cached_zero(monkeypatch):
@@ -318,3 +347,15 @@ async def test_failed_stripe_page_does_not_return_partial_or_cached_zero(monkeyp
     assert await sm.stripe_facts(NOW) is None
     assert await sm.stripe_facts(NOW) == sm.StripeFacts([], [], [])
     assert await sm.stripe_facts(NOW) == sm.StripeFacts([], [], [])
+
+
+def test_partial_project_cost_does_not_become_a_complete_billed_tile_or_a_pass():
+    billed = [{"day": "2026-12-01", "usd": 0.10}]
+    voice = [["person_a", "user_a", "", "2026-12-01", 60, 0.10, "usage"]]
+    money = sm.money(sm.StripeFacts([], [], []), billed, voice, [], NOW, 7)
+    assert money["voice_cost_source"] is None
+    assert money["tiles"]["voice_cost"]["value"] is None
+    assert money["openai_project"] == {"reported_usd": 0.10, "reported_days": 1, "expected_days": 7}
+    assert money["checks"][0]["reason"] == "billing_incomplete"
+    assert money["checks"][0]["theirs"] is None
+    assert money["checks"][0]["ok"] is None

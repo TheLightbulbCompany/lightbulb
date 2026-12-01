@@ -15,7 +15,7 @@ vi.mock(import("../sections"), async (importOriginal) => {
   return {
     ...(await importOriginal()),
     ...Object.fromEntries(
-      ["Channels", "Cohorts", "Funnel", "Headline", "Invites", "People", "Reliability", "Setup", "Signals", "Sources"].map((n) => [n, stub(n)]),
+      ["Cohorts", "Headline", "Invites", "People", "Reliability", "Setup", "Signals", "Sources"].map((n) => [n, stub(n)]),
     ),
   };
 });
@@ -92,9 +92,31 @@ describe("spark page", () => {
     expect(toggle.form?.getAttribute("action")).toBe("/spark");
     expect(new FormData(toggle.form!).get("tab")).toBe("growth");
     expect(new FormData(toggle.form!).get("days")).toBe("30");
-    for (const panel of ["Funnel", "Cohorts", "Channels", "People", "Invites"]) {
+    for (const panel of ["Cohorts", "People", "Invites"]) {
       expect(screen.getByText(`${panel} ok`)).toBeTruthy();
     }
+  });
+
+  it("names unavailable growth stages and displays available counts for the selected range", async () => {
+    getSpark.mockResolvedValue({
+      data: {
+        growth: {
+          through: "2026-11-30T14:00:00+00:00",
+          steps: [
+            { label: "Website visitors", n: null, of_prev: null },
+            { label: "First conversation", n: 4, of_prev: { k: 1, n: 2 } },
+          ],
+          channels: [{ channel: "referral", installs: 4 }],
+        },
+      },
+      source_state: "partial",
+      errors: [{ domain: "posthog:growth_web", reason: "timeout" }],
+    });
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "growth", days: "30" }) }));
+    expect(screen.getByText(/Last 30 days through 2026-11-30 14:00 UTC/)).toBeTruthy();
+    expect(screen.getByRole("row", { name: /Website visitors Unavailable/ })).toBeTruthy();
+    expect(screen.getByRole("row", { name: /First conversation 4 1 \/ 2/ })).toBeTruthy();
+    expect(screen.getByRole("row", { name: /referral 4/ })).toBeTruthy();
   });
 
   it("renders Quality from PostHog at the selected range with the team filter honored", async () => {

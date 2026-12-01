@@ -53,19 +53,6 @@ export function Headline({ data }: { data: SparkData }) {
   );
 }
 
-export function Funnel({ data }: { data: SparkData }) {
-  return (
-    <Card title="Funnel: installs in the last 30 days reaching each step">
-      <Table head={["Step", "Installs"]} rows={data.funnel.map((f) => [f.step, kn(f)])} />
-      <p className="mt-2 text-xs text-muted-foreground">
-        Download clicks (anonymous web traffic, not a step):{" "}
-        {data.downloads.map((d) => `${d.key} ${d.count}`).join(", ") || "none"}. Channel attribution for non-referred
-        users is not yet measurable.
-      </p>
-    </Card>
-  );
-}
-
 export function Cohorts({ data }: { data: SparkData }) {
   return (
     <Card title="Install cohorts by week and platform">
@@ -80,14 +67,6 @@ export function Cohorts({ data }: { data: SparkData }) {
           c.w4 ? kn(c.w4) : "too early",
         ])}
       />
-    </Card>
-  );
-}
-
-export function Channels({ data }: { data: SparkData }) {
-  return (
-    <Card title="Activated in 24h by channel (installs in the last 60 days; creator codes and referral)">
-      <Table head={["Channel", "Activated 24h"]} rows={data.channels.map((c) => [c.channel, kn(c.activated_24h)])} />
     </Card>
   );
 }

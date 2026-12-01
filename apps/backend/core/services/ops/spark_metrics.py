@@ -31,7 +31,7 @@ from typing import Any, NamedTuple
 from core.config import settings
 from core.services import posthog_admin
 from core.services.ops import envelope as env
-from core.services.ops import spark_accounts, spark_money, spark_quality, spark_usage
+from core.services.ops import spark_accounts, spark_growth, spark_money, spark_quality, spark_usage
 from core.services.ops.growth import _hogql_filter, _monday, _parse_ts, _utc_date, _weeks
 
 WEEKS = 12
@@ -69,6 +69,8 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "problems": ("success", "brain_unavailable_installs_24h"),
     "quality": ("quality",),
     "downloads": ("downloads",),
+    "growth_web": (),  # Growth reports availability per step.
+    "growth_installs": (),
     "voice_monthly": ("money",),
     "voice_cost": (),  # Money exposes availability for each source separately.
     "subs": ("money",),
@@ -134,7 +136,8 @@ def _human(p: str = "") -> str:
 
 
 def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | None = None) -> dict[str, str]:
-    w = _hogql_filter(settings.ENVIRONMENT or "")
+    environment = _hogql_filter(settings.ENVIRONMENT or "")
+    w = environment
     excluded = "" if include_team else _internal_filter(excluded_ids)
     if excluded:
         w = f"{w} and {excluded}"
@@ -151,6 +154,7 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
     after = "e.timestamp >= l.launch"
     e_day = "toDate(toTimeZone(e.timestamp, 'UTC'))"
     return {
+        **spark_growth.queries(w, environment, _release_install()),
         # Doers, weekly: persons with a human task on >= 2 distinct UTC days in the UTC week.
         "doers_weekly": f"""
             select wk, count() from (
@@ -963,6 +967,8 @@ async def _refresh_posthog(
                 return late
             # Reaching the explicit SQL limit can hide activity and make a returning person look new.
             if not result["error"]:
+                if n in spark_growth.ROW_CAP and len(result["results"]) >= spark_growth.ROW_CAP[n]:
+                    return {**result, "error": "growth row limit reached"}
                 if n == "conversations" and len(result["results"]) >= CONVERSATION_CAP:
                     return {**result, "error": "conversation row limit reached"}
                 if n == "voice_cost" and len(result["results"]) >= VOICE_COST_CAP:
@@ -1095,6 +1101,17 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
     # A cached batch without a valid refresh time can only use its original request cutoff.
     snapshot = min(reported_at or posthog.fetched_at, posthog.fetched_at, now)
     data = derive(rows, now, accounts=accounts, days=days, activity_as_of=snapshot)
+    growth_cutoff = min(
+        now,
+        posthog.fetched_at,
+        *(_computed_at(results[name]) or posthog.fetched_at for name in spark_growth.ROW_CAP if name not in failures),
+    )
+    data["growth"] = spark_growth.derive(
+        rows["growth_web"] if "growth_web" not in failures else None,
+        rows["growth_installs"] if "growth_installs" not in failures else None,
+        growth_cutoff,
+        days,
+    )
     voice_rows = rows.get("voice_cost") if "voice_cost" not in failures else None
     try:
         money = spark_money.money(stripe, costs, voice_rows, accounts, now, days, include_team=include_team)

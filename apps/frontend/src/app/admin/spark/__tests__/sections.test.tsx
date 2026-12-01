@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import type { SparkData } from "../../_lib/api";
-import { Channels, Cohorts, Funnel, Headline, Invites, People, Reliability, Setup, Signals, Sources, kn } from "../sections";
+import { Cohorts, Headline, Invites, People, Reliability, Setup, Signals, Sources, kn } from "../sections";
 
 const DATA: SparkData = {
   generated_at: "2026-11-24T12:00:00Z",
@@ -153,9 +153,7 @@ describe("spark sections", () => {
     render(
       <>
         <Headline data={DATA} />
-        <Funnel data={DATA} />
         <Cohorts data={DATA} />
-        <Channels data={DATA} />
         <People data={DATA} />
         <Reliability data={DATA} />
       </>,
@@ -164,6 +162,5 @@ describe("spark sections", () => {
     expect(screen.getByText("too early")).toBeTruthy();
     expect(screen.getByText("2 / 3 (67%)")).toBeTruthy();
     expect(screen.getByText("a@b.co")).toBeTruthy();
-    expect(screen.getByText(/Channel attribution for non-referred users is not yet measurable/)).toBeTruthy();
   });
 });

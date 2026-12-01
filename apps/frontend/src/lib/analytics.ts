@@ -4,8 +4,7 @@
  *
  * The admin dashboard (apps/backend/core/services/ops/spark_metrics.py) reads exactly these web-originated
  * things, so they stay: the `spark_download_clicked` event (properties `source`, and `environment` plus the
- * automatic `$host`, which every query filters on), and the person properties `$initial_utm_source` and
- * `email`. Nothing else the website sends is read by anything.
+ * automatic `$host`), and person properties for first-touch source and email.
  */
 
 import posthog from "posthog-js";
@@ -69,10 +68,58 @@ export function captureException(error: unknown, properties?: Record<string, unk
   else posthog.captureException(error);
 }
 
-/** Bind the Clerk user id to this browser's PostHog person (this is what carries `$initial_utm_source`). */
+const SPARK_FIRST_TOUCH = "spark.web.first_touch";
+const UTM_FIELDS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "utm_id"];
+
+/** Retain the first eligible landing until the browser identifies. Referrer stores only the external origin. */
+export function recordSparkFirstTouch(): void {
+  if (!isLoaded() || typeof window === "undefined") return;
+  const { hostname, pathname, search } = window.location;
+  if (!["thelightbulb.company", "www.thelightbulb.company"].includes(hostname) ||
+      !["/", "/os", "/os/"].includes(pathname)) return;
+
+  try {
+    if (posthog.has_opted_out_capturing()) {
+      window.localStorage.removeItem(SPARK_FIRST_TOUCH);
+      return;
+    }
+    if (window.localStorage.getItem(SPARK_FIRST_TOUCH) !== null) return;
+    const params = new URLSearchParams(search);
+    const properties: Record<string, string> = { spark_first_utm_source: "" };
+    for (const field of UTM_FIELDS) {
+      const value = params.get(field)?.trim();
+      if (value && /^[\p{L}\p{N} _.-]{1,160}$/u.test(value)) properties[`spark_first_${field}`] = value;
+    }
+    if (document.referrer) {
+      const referrer = new URL(document.referrer);
+      if (["https:", "http:"].includes(referrer.protocol) &&
+          !["thelightbulb.company", "www.thelightbulb.company"].includes(referrer.hostname)) {
+        properties.spark_first_referrer = referrer.origin;
+      }
+    }
+    window.localStorage.setItem(SPARK_FIRST_TOUCH, JSON.stringify(properties));
+  } catch {
+    // Private browsing or blocked storage can prevent carry-over to the sign-in page.
+  }
+}
+
+/** Bind the Clerk user id to this browser's PostHog person. */
 export function identify(distinctId: string, properties?: Record<string, unknown>): void {
   if (typeof window === "undefined" || !isLoaded()) return;
-  posthog.identify(distinctId, properties);
+  let firstTouch: Record<string, string> | undefined;
+  if (["thelightbulb.company", "www.thelightbulb.company"].includes(window.location.hostname)) {
+    try {
+      const raw = window.localStorage.getItem(SPARK_FIRST_TOUCH);
+      if (raw) {
+        window.localStorage.removeItem(SPARK_FIRST_TOUCH);
+        if (!posthog.has_opted_out_capturing()) firstTouch = JSON.parse(raw);
+      }
+    } catch {
+      // Identify normally when browser storage is blocked.
+    }
+  }
+  if (firstTouch) posthog.identify(distinctId, properties, firstTouch);
+  else posthog.identify(distinctId, properties);
 }
 
 /** Clear the bound person on sign-out. */

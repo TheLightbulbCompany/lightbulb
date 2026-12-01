@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { usePathname } from "next/navigation";
 import { useAuth, useUser } from "@clerk/nextjs";
 
 import {
@@ -9,6 +10,7 @@ import {
   client as posthogClient,
   identify,
   init as initAnalytics,
+  recordSparkFirstTouch,
   register,
   reset,
   withoutChatQuery,
@@ -148,22 +150,28 @@ function PostHogInit() {
 function PostHogIdentify() {
   const { isSignedIn, userId } = useAuth();
   const { user } = useUser();
+  const pathname = usePathname();
   const identifiedRef = useRef<string | null>(null);
+  const trackedPathRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!currentKey()) return;
 
-    if (isSignedIn && userId && identifiedRef.current !== userId) {
-      // The dashboard reads the person's `email`; the same call sends `$initial_utm_source`.
-      identify(userId, { email: user?.primaryEmailAddress?.emailAddress });
-      identifiedRef.current = userId;
-    } else if (!isSignedIn && identifiedRef.current) {
+    if (!isSignedIn && identifiedRef.current) {
       reset();
       identifiedRef.current = null;
       // reset() clears super properties.
       register({ environment: currentEnvironment() });
     }
-  }, [isSignedIn, userId, user]);
+    if (trackedPathRef.current !== window.location.pathname) {
+      if (!identifiedRef.current) recordSparkFirstTouch();
+      trackedPathRef.current = window.location.pathname;
+    }
+    if (isSignedIn && userId && identifiedRef.current !== userId) {
+      identify(userId, { email: user?.primaryEmailAddress?.emailAddress });
+      identifiedRef.current = userId;
+    }
+  }, [isSignedIn, userId, user, pathname]);
 
   return null;
 }

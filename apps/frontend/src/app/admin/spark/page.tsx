@@ -4,13 +4,14 @@ import { Card } from "@/components/admin/Card";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
 
 import { getSpark } from "../_lib/api";
+import { Growth } from "./growth";
 import { Header, type SparkTab } from "./header";
 import { Money } from "./money";
 import { Overview } from "./overview";
 import { Quality } from "./quality";
 import { Usage } from "./usage";
 import { DoersChart } from "./charts";
-import { Channels, Cohorts, Funnel, Headline, Invites, People } from "./sections";
+import { Cohorts, Headline, Invites, People } from "./sections";
 
 export const dynamic = "force-dynamic";
 // The backend may take up to 25 seconds (the first load after a query changes); the API gateway allows 30.
@@ -57,10 +58,6 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
         />
       ) : null}
 
-      {data && tab === "growth" ? (
-        <p className="text-sm text-muted-foreground">These panels use their own reporting periods. The date range above applies to rolling Overview, Usage, Money and Quality metrics.</p>
-      ) : null}
-
       {data?.truncated && tab === "growth" ? (
         <p className="text-sm text-destructive">The install list reached 5,000 entries. Some older installs are missing from these metrics.</p>
       ) : null}
@@ -73,22 +70,15 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
 
       {data && tab === "growth" ? (
         <>
+          <Growth data={data.growth} days={days} />
           <Section title="Headline" keys={["wad", "brain_unavailable_installs_24h"]} off={off}>
             <Headline data={data} />
           </Section>
-          <div className="grid gap-6 xl:grid-cols-2">
-            <Section title="Weekly Active Doers" keys={["wad"]} off={off}>
-              <DoersChart data={data} />
-            </Section>
-            <Section title="Funnel" keys={["funnel", "downloads"]} off={off}>
-              <Funnel data={data} />
-            </Section>
-          </div>
+          <Section title="Weekly Active Doers" keys={["wad"]} off={off}>
+            <DoersChart data={data} />
+          </Section>
           <Section title="Install cohorts" keys={["cohorts"]} off={off}>
             <Cohorts data={data} />
-          </Section>
-          <Section title="Channels" keys={["channels"]} off={off}>
-            <Channels data={data} />
           </Section>
           <Section title="People" keys={["people"]} off={off}>
             <People data={data} />

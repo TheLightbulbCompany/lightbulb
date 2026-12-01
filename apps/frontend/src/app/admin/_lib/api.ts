@@ -152,7 +152,14 @@ export type SparkQuality = {
   versions: { version: string; platform: string; people: number }[];
 };
 
+export type GrowthData = {
+  through: string;
+  steps: { label: string; n: number | null; of_prev: Kn | null }[];
+  channels: { channel: string; installs: number }[] | null;
+};
+
 export interface SparkData {
+  growth?: GrowthData;
   quality?: SparkQuality;
   overview?: Overview | null;
   usage?: Usage | null;

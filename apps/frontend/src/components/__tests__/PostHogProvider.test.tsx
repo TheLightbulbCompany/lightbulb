@@ -7,6 +7,7 @@ const mockInit = vi.fn();
 const mockCapture = vi.fn();
 const mockCaptureException = vi.fn();
 const mockIdentify = vi.fn();
+const mockOptedOut = vi.fn(() => false);
 const mockReset = vi.fn();
 const mockRegister = vi.fn();
 const mockStopRecording = vi.fn();
@@ -32,6 +33,7 @@ vi.mock("posthog-js", () => {
     capture: mockCapture,
     captureException: mockCaptureException,
     identify: mockIdentify,
+    has_opted_out_capturing: mockOptedOut,
     reset: mockReset,
     register: mockRegister,
     stopSessionRecording: mockStopRecording,
@@ -68,6 +70,12 @@ vi.mock("next/navigation", () => ({
 }));
 
 describe("PostHogProvider", () => {
+  function navigate(path: string) {
+    window.history.replaceState({}, "", path);
+    const { pathname, search } = new URL(path, "https://thelightbulb.company");
+    vi.stubGlobal("location", { ...window.location, hostname: "thelightbulb.company", pathname, search });
+  }
+
   beforeEach(() => window.sessionStorage.clear());
   const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 
@@ -86,13 +94,13 @@ describe("PostHogProvider", () => {
     mockCapture.mockClear();
     mockCaptureException.mockClear();
     mockIdentify.mockClear();
+    mockOptedOut.mockReset().mockReturnValue(false);
     mockReset.mockClear();
     mockRegister.mockClear();
     mockStopRecording.mockClear();
     mockStartRecording.mockClear();
     document.body.classList.remove("ph-no-capture");
-    window.history.replaceState({}, "", "/");
-    vi.stubGlobal("location", { ...window.location, hostname: "thelightbulb.company" });
+    navigate("/");
     mockRouterState.pathname = "/";
     mockRouterState.search = "";
     mockClerkState.isSignedIn = false;
@@ -227,6 +235,7 @@ describe("PostHogProvider", () => {
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
     mockClerkState.isSignedIn = true;
     mockClerkState.userId = "user_123";
+    navigate("/sign-in");
     mockClerkState.user = {
       primaryEmailAddress: { emailAddress: "user@example.com" },
       firstName: "A",
@@ -238,6 +247,44 @@ describe("PostHogProvider", () => {
 
     expect(mockIdentify).toHaveBeenCalledTimes(1);
     expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: "user@example.com" });
+  });
+
+  it("sets original Spark landing attribution once on identify", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=launch&utm_campaign=first");
+    const referrer = vi.spyOn(document, "referrer", "get").mockReturnValue("https://example.com/private?q=ticket");
+    try {
+      const { PostHogProvider } = await import("../PostHogProvider");
+      const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+      navigate("/sign-in?utm_source=later");
+      mockClerkState.isSignedIn = true;
+      mockClerkState.userId = "user_123";
+      rerender(<PostHogProvider><div /></PostHogProvider>);
+
+      expect(mockIdentify).toHaveBeenCalledWith(
+        "user_123", { email: undefined },
+        { spark_first_utm_source: "launch", spark_first_utm_campaign: "first", spark_first_referrer: "https://example.com" },
+      );
+    } finally {
+      referrer.mockRestore();
+    }
+  });
+
+  it("does not carry a landing from when PostHog capture was opted out", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    mockOptedOut.mockReturnValue(true);
+    navigate("/os?utm_source=private");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+    mockOptedOut.mockReturnValue(false);
+    navigate("/sign-in");
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
   });
 
   it("sends no $pageview and no landing event of its own", async () => {

@@ -196,7 +196,7 @@ def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account(
     assert "if(" + f + ", 1, 0) as has_account" in qs["installs"]  # "signed in" = the person owns an account
     assert "countIf(e.event = 'signin_completed'" not in qs["installs"]
     for name, q in qs.items():
-        if name not in ("installs", "downloads", "conversations", "voice_cost"):
+        if name not in ("installs", "downloads", "conversations", "voice_cost", "growth_web", "growth_installs"):
             assert f in q, name  # usage: signed-in people only
     assert "startsWith(distinct_id, 'user_')" in qs["voice_cost"]
     assert f not in qs["downloads"] and sm._release_install() not in qs["downloads"]
@@ -204,7 +204,7 @@ def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account(
 
 def test_queries_define_human_task_and_bound_scans():
     qs = sm.build_queries()
-    assert len(qs) <= 18  # legacy queries, conversations, voice cost and range-aware Quality
+    assert len(qs) <= 20  # legacy queries plus conversations, voice cost, Quality and Growth
     for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version", "quality"):
         assert "!= 'automation'" in qs[name], name
     assert ">= 2" in qs["doers_weekly"] and "uniq(toDate(toTimeZone(timestamp, 'UTC')))" in qs["doers_weekly"]
@@ -326,7 +326,7 @@ async def test_failed_query_degrades_only_its_sections_and_is_cached_briefly():
     async def fake(stem, q, **_):
         return (
             {"columns": [], "results": [], "stubbed": False, "error": "timeout"}
-            if "spark_download_clicked" in q
+            if stem.endswith("_downloads")
             else _ok([])
         )
 

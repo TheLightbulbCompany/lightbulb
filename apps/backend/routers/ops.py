@@ -9,6 +9,8 @@ from typing import Annotated, Literal
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 
+from pydantic import BaseModel, Field
+
 from core.auth import AuthContext, require_platform_admin
 from core.services.ops import envelope as env
 from core.services.ops import spark_people
@@ -37,15 +39,15 @@ def _private(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
 
 
-@router.get("/spark/people")
-async def search_spark_people(
-    email: Annotated[str, Query(min_length=1, max_length=254)],
-    response: Response,
-    _auth: Admin,
-    team: Literal["0", "1"] = "0",
-):
+class PeopleSearch(BaseModel):
+    email: Annotated[str, Field(min_length=1, max_length=254)]
+    team: Literal["0", "1"] = "0"
+
+
+@router.post("/spark/people")
+async def search_spark_people(body: PeopleSearch, response: Response, _auth: Admin):
     _private(response)
-    return await spark_people.search(email, team == "1")
+    return await spark_people.search(body.email, body.team == "1")
 
 
 @router.get("/spark/people/{user_id}")

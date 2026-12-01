@@ -3,7 +3,7 @@ import { auth } from "@clerk/nextjs/server";
 import { Card } from "@/components/admin/Card";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
 
-import { getSpark, getSparkPerson, getSparkTools, getSparkTraces, searchSparkPeople } from "../_lib/api";
+import { getSpark, getSparkPerson, getSparkTools, getSparkTraces } from "../_lib/api";
 import { Growth } from "./growth";
 import { Header, type SparkTab } from "./header";
 import { Money } from "./money";
@@ -42,21 +42,19 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
   const { getToken } = await auth();
   const token = await getToken();
   if (tab === "people") {
-    const email = typeof query?.email === "string" ? query.email.trim() : undefined;
     const user = typeof query?.user === "string" ? query.user : undefined;
     const day = typeof query?.day === "string" ? query.day : new Date().toISOString().slice(0, 10);
     const selected = typeof query?.task === "string" ? query.task : undefined;
     const exactUpload = Boolean(selected) && query?.exact_upload === "1";
     const before = typeof query?.before === "string" ? query.before : undefined;
-    const [matches, history, traces] = await Promise.all([
-      token && email ? searchSparkPeople(token, email, team) : null,
+    const [history, traces] = await Promise.all([
       token && user ? getSparkPerson(token, user, before, team) : null,
       token && user ? getSparkTraces(token, user, day, selected, team, exactUpload) : null,
     ]);
     return (
       <div className="space-y-6">
-        <Header tab={tab} days={days} team={team} peopleQuery={{ email, user, day, task: selected, before, exact_upload: exactUpload ? "1" : undefined }} />
-        <People email={email} matches={matches} user={user} history={history} day={day} traces={traces} selected={selected} exactUpload={exactUpload} before={before} team={team} days={days} />
+        <Header tab={tab} days={days} team={team} peopleQuery={{ user, day, task: selected, before, exact_upload: exactUpload ? "1" : undefined }} />
+        <People user={user} history={history} day={day} traces={traces} selected={selected} exactUpload={exactUpload} before={before} team={team} days={days} />
       </div>
     );
   }

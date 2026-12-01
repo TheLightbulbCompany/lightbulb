@@ -1,16 +1,33 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, afterEach, expect, it, vi } from "vitest";
 
 import { People, ToolUsage } from "../people";
 import { TraceViewer } from "../trace";
 
+vi.mock("@clerk/nextjs", () => ({
+  useAuth: () => ({ getToken: async () => "test-token" }),
+}));
+
+afterEach(() => vi.unstubAllGlobals());
+
 describe("Spark People", () => {
-  it("links an email match to its account", () => {
-    render(<People team={true} days={30} email="example" history={null} traces={null} matches={[{
-      user_id: "user_Test", email: "sample@example.test", created: 0, status: "trialing",
-      trial_ends: null, voice_s: 0, paying: false,
-    }]} />);
-    expect(screen.getByRole("link", { name: "sample@example.test" })).toHaveAttribute("href", "/spark?tab=people&user=user_Test&team=1&days=30");
+  it("posts email in the body and links a match by account ID", async () => {
+    const fetchSearch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [{ user_id: "user_Test", email: "sample@example.test" }],
+    });
+    vi.stubGlobal("fetch", fetchSearch);
+    render(<People team={true} days={30} history={null} traces={null} />);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "sample@example.test" } });
+    fireEvent.submit(screen.getByRole("searchbox").closest("form")!);
+
+    expect(await screen.findByRole("link", { name: "sample@example.test" }))
+      .toHaveAttribute("href", "/spark?tab=people&user=user_Test&team=1&days=30");
+    expect(fetchSearch).toHaveBeenCalledWith("/api/v1/ops/spark/people", expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ email: "sample@example.test", team: "1" }),
+      headers: expect.objectContaining({ Authorization: "Bearer test-token" }),
+    }));
   });
 
   it("shows available traces alongside missing and corrupt ones", () => {

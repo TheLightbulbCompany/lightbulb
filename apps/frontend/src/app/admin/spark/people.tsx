@@ -2,7 +2,8 @@ import Link from "next/link";
 
 import { Card } from "@/components/admin/Card";
 
-import type { Account, PersonHistory, SparkDays, TopTools, Traces } from "../_lib/api";
+import type { PersonHistory, SparkDays, TopTools, Traces } from "../_lib/api";
+import { PeopleSearch } from "./people-search";
 import { TraceViewer } from "./trace";
 
 const linkStyle = "text-foreground underline underline-offset-2";
@@ -27,10 +28,8 @@ function dateAt(epoch: number) {
 }
 
 export function People({
-  email, matches, user, history, day, traces, selected, exactUpload, before, team, days,
+  user, history, day, traces, selected, exactUpload, before, team, days,
 }: {
-  email?: string;
-  matches: Account[] | null;
   user?: string;
   history: PersonHistory | null;
   day?: string;
@@ -44,29 +43,7 @@ export function People({
   const account = history?.account;
   return (
     <>
-      <Card title="Find a Spark account">
-        <form action="/spark" method="get" className="flex flex-wrap items-end gap-2 text-sm">
-          <input type="hidden" name="tab" value="people" />
-          <input type="hidden" name="team" value={team ? "1" : "0"} />
-          <input type="hidden" name="days" value={days} />
-          <label className="grid gap-1">
-            Email
-            <input type="search" name="email" defaultValue={email} required maxLength={254} className={inputStyle} />
-          </label>
-          <button className={buttonStyle}>Search</button>
-        </form>
-        {email && matches === null ? <p className="mt-3 text-sm">Account search is unavailable.</p> : null}
-        {email && matches?.length === 0 ? <p className="mt-3 text-sm">No matching Spark accounts.</p> : null}
-        {matches?.length ? (
-          <ul className="mt-3 space-y-1 text-sm">
-            {matches.map((match) => (
-              <li key={match.user_id}><Link href={peopleHref(match.user_id, team, days)} prefetch={false} className={linkStyle}>
-                {match.email || match.user_id}
-              </Link></li>
-            ))}
-          </ul>
-        ) : null}
-      </Card>
+      <PeopleSearch key={team ? "team" : "public"} team={team} days={days} />
       {user && !account ? <Card><p className="text-sm">Spark account unavailable.</p></Card> : null}
       {account && history ? (
         <>

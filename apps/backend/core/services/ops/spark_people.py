@@ -228,12 +228,10 @@ async def _row(user_id: str) -> dict | None:
 
 
 async def trace_visible(user_id: str, include_team: bool) -> bool:
-    if include_team:
-        return True
-    if spark_accounts.is_team(user_id):
-        return False
     row = await _row(user_id)
-    return not spark_accounts.is_team(user_id, email=(row or {}).get("email") or "")
+    if not row or row.get("os_deleted_at") or row.get("os_analytics_off"):
+        return False
+    return include_team or not spark_accounts.is_team(user_id, email=row.get("email") or "")
 
 
 async def person(user_id: str, before: str | None, include_team: bool = False) -> dict | None:

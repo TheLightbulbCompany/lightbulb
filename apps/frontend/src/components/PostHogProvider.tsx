@@ -1,8 +1,10 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { useAuth, useUser } from "@clerk/nextjs";
+
+import { isAdminBrowser } from "@/lib/adminAnalytics";
 
 import {
   Provider as AnalyticsProvider,
@@ -39,8 +41,6 @@ const POSTHOG_URL_KEYS = [
  */
 export function resolveEnvironment(hostname: string | undefined): "prod" | "launch" | "dev" {
   const host = (hostname ?? "").toLowerCase();
-  // admin.thelightbulb.company is the prod admin dashboard; the readout's $host filter keeps it
-  // out of the product funnel.
   if (host === "thelightbulb.company" || host === "www.thelightbulb.company" || host === "admin.thelightbulb.company") {
     return "prod";
   }
@@ -53,20 +53,20 @@ const currentEnvironment = () =>
   resolveEnvironment(typeof window === "undefined" ? undefined : window.location.hostname);
 
 // Dev, preview and local hosts may receive a bundle with the production key.
-const currentKey = () => currentEnvironment() === "dev" ? "" : POSTHOG_KEY;
+const currentKey = () => isAdminBrowser() || currentEnvironment() === "dev" ? "" : POSTHOG_KEY;
 
-/**
- * Initialise PostHog on first client mount.
- *
- * Previously called at module-evaluation time, which ran during SSR
- * import (no-op due to the `typeof window` guard) AND re-fired on every
- * Fast Refresh hot reload during dev — wasted work and a hidden cost on
- * first import even when PostHog is disabled at runtime. Routed through
- * `useEffect` + an `initializedRef` so the init runs exactly once on the
- * client.
- */
 function PostHogInit() {
+  const pathname = usePathname();
   const initializedRef = useRef(false);
+  const replayDisabled = useRef(false);
+  useLayoutEffect(() => {
+    const admin = isAdminBrowser();
+    if (initializedRef.current && admin !== replayDisabled.current) {
+      replayDisabled.current = admin;
+      posthogClient.set_config({ disable_session_recording: admin });
+    }
+  }, [pathname]);
+
   useEffect(() => {
     const key = currentKey();
     if (initializedRef.current || !key) return;
@@ -107,7 +107,7 @@ function PostHogInit() {
         }),
       },
       before_send: (event) => {
-        if (!event) return null;
+        if (!event || isAdminBrowser() || replayDisabled.current) return null;
         // The SDK adds entry URLs to event props and initial URLs to person
         // props ($set_once, including on $identify). Cover both wire shapes.
         for (const candidate of [event.properties, event.$set, event.$set_once,
@@ -144,11 +144,11 @@ function PostHogInit() {
     // `environment` is a super property because the dashboard's queries filter on it. Must come after
     // init(): register() no-ops until the SDK has loaded.
     register({ environment: currentEnvironment() });
-  }, []);
+  }, [pathname]);
+  const key = currentKey();
   useEffect(() => {
-    const key = currentKey();
     if (key) return watchCaptureConsent(key);
-  }, []);
+  }, [key]);
   return null;
 }
 
@@ -190,14 +190,15 @@ function PostHogIdentify() {
  * is safe even without NEXT_PUBLIC_POSTHOG_KEY.
  */
 function PostHogErrorForwarder() {
+  const key = currentKey();
   useEffect(() => {
-    if (!currentKey()) return;
+    if (!key) return;
 
     const onError = (event: ErrorEvent) => {
-      captureException(event.error ?? new Error(event.message));
+      if (currentKey()) captureException(event.error ?? new Error(event.message));
     };
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {
-      captureException(event.reason ?? new Error("unhandledrejection"));
+      if (currentKey()) captureException(event.reason ?? new Error("unhandledrejection"));
     };
 
     window.addEventListener("error", onError);
@@ -206,7 +207,7 @@ function PostHogErrorForwarder() {
       window.removeEventListener("error", onError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
     };
-  }, []);
+  }, [key]);
 
   return null;
 }

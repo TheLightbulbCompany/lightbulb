@@ -12,6 +12,7 @@ const mockReset = vi.fn();
 const mockOptOut = vi.fn();
 const mockOptIn = vi.fn();
 const mockRegister = vi.fn();
+const mockSetConfig = vi.fn();
 const mockStopRecording = vi.fn();
 const mockStartRecording = vi.fn();
 const mockRouterState = vi.hoisted(() => ({
@@ -40,6 +41,7 @@ vi.mock("posthog-js", () => {
     opt_out_capturing: mockOptOut,
     opt_in_capturing: mockOptIn,
     register: mockRegister,
+    set_config: mockSetConfig,
     stopSessionRecording: mockStopRecording,
     startSessionRecording: mockStartRecording,
   };
@@ -77,7 +79,7 @@ describe("PostHogProvider", () => {
   function navigate(path: string) {
     window.history.replaceState({}, "", path);
     const { pathname, search } = new URL(path, "https://thelightbulb.company");
-    vi.stubGlobal("location", { ...window.location, hostname: "thelightbulb.company", pathname, search });
+    vi.stubGlobal("location", { ...window.location, host: "thelightbulb.company", hostname: "thelightbulb.company", pathname, search });
   }
 
   beforeEach(() => window.sessionStorage.clear());
@@ -101,6 +103,7 @@ describe("PostHogProvider", () => {
     mockOptedOut.mockReset().mockReturnValue(false);
     mockReset.mockClear();
     mockRegister.mockClear();
+    mockSetConfig.mockClear();
     mockStopRecording.mockClear();
     mockStartRecording.mockClear();
     document.body.classList.remove("ph-no-capture");
@@ -127,11 +130,11 @@ describe("PostHogProvider", () => {
     expect(mockInit).not.toHaveBeenCalled();
   });
 
-  it.each(["dev.thelightbulb.company", "admin.dev.thelightbulb.company", "preview.vercel.app", "localhost"])(
+  it.each(["admin.thelightbulb.company", "dev.thelightbulb.company", "admin.dev.thelightbulb.company", "preview.vercel.app", "localhost"])(
     "renders children without initializing or identifying on %s even when a key is present",
     async (hostname) => {
       process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
-      vi.stubGlobal("location", { ...window.location, hostname });
+      vi.stubGlobal("location", { ...window.location, host: hostname, hostname });
       mockClerkState.isSignedIn = true;
       mockClerkState.userId = "user_test_123";
 
@@ -145,6 +148,33 @@ describe("PostHogProvider", () => {
       expect(mockCaptureException).not.toHaveBeenCalled();
     },
   );
+
+  it("skips initialization on a direct admin path", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/admin/spark");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    render(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockInit).not.toHaveBeenCalled();
+  });
+
+  it("drops events during navigation and disables replay on admin paths", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+    const { before_send: send } = mockInit.mock.calls[0][1];
+    navigate("/admin/spark");
+    expect(send({ event: "$pageview", properties: {} })).toBeNull();
+    expect(send({ event: "$snapshot", properties: {} })).toBeNull();
+    mockRouterState.pathname = "/admin/spark";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockSetConfig).toHaveBeenCalledWith({ disable_session_recording: true });
+
+    navigate("/os");
+    mockRouterState.pathname = "/os";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockSetConfig).toHaveBeenLastCalledWith({ disable_session_recording: false });
+    expect(send({ event: "$pageview", properties: {} })).not.toBeNull();
+  });
 
   it("initializes PostHog with session_recording + same-origin api_host when key is set", async () => {
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";

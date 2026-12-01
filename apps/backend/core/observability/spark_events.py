@@ -158,6 +158,8 @@ SERVER_EVENT_PROPERTIES: dict[str, dict[str, Callable[[object], bool] | None]] =
         "app_version": None,
         "cost_usd": _nonnegative_amount,
         "priced": _enum("usage", "estimate"),
+        "session_started_at": lambda v: type(v) is int and v > 0,
+        "capacity_rejected": _bool,
     },
 }
 

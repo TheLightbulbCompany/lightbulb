@@ -28,6 +28,13 @@ _RESET_SECONDS = {
     "991ff3f1eb2844594f49e59f68c250296be654b84c32293c650c0641f85ad40d": 800,
 }
 
+# Start of the first production rollout with account_created (deploy run 44940481961, effd912d47).
+# Accounts made during the rollout are checked rather than presumed legacy.
+_ACCOUNT_EVENT_ROLLOUT = int(datetime(2026, 11, 21, 19, 21, 14, tzinfo=UTC).timestamp())
+# The voice sideband expires sessions at two hours and waits up to 30 seconds to finalize.
+# Allow extra time for delayed delivery before reconciling the preceding UTC day.
+_VOICE_CLOSE_LOOKAHEAD = 3 * 3600
+
 _SPARK = "toString(properties.product) = 'spark'"
 _PROD = f"{_SPARK} and {_hogql_filter('prod')}"
 _CLERK = "startsWith(distinct_id, 'user_')"
@@ -35,14 +42,14 @@ _CLERK = "startsWith(distinct_id, 'user_')"
 _ROW_CAP = 10000
 
 
-def _result(name, ours, theirs, detail="", *, tolerance=0):
+def _result(name, ours, theirs, detail="", *, tolerance=0, agrees=True):
     diff = round(ours - theirs, 8) if ours is not None and theirs is not None else None
     return {
         "name": name,
         "ours": ours,
         "theirs": theirs,
         "diff": diff,
-        "ok": None if diff is None else abs(diff) <= tolerance,
+        "ok": None if diff is None else agrees and abs(diff) <= tolerance,
         "detail": detail,
     }
 
@@ -62,18 +69,30 @@ def revenue(stripe, posthog, start, end):
     def cents(rows, field):
         return sum(round(Decimal(str(row["amount_usd"])) * 100) for row in rows if start <= row[field] < end)
 
-    theirs = (cents(stripe.invoices, "paid_at") - cents(stripe.refunds, "at")) / 100 if stripe is not None else None
+    stripe_amounts = (cents(stripe.invoices, "paid_at"), cents(stripe.refunds, "at")) if stripe is not None else None
+    ours = (posthog[0] - posthog[1]) / 100 if posthog is not None else None
+    theirs = (stripe_amounts[0] - stripe_amounts[1]) / 100 if stripe_amounts is not None else None
     detail = _unavailable(("Stripe", stripe), ("PostHog revenue", posthog))
-    return _result(_REVENUE, posthog, theirs, detail or "PostHog vs Stripe paid invoices less refunds, USD.")
+    agrees = posthog == stripe_amounts
+    if not detail:
+        detail = (
+            "PostHog vs Stripe paid invoices less refunds, USD."
+            if agrees
+            else "PostHog payments and Stripe paid invoices or refunds differ before netting."
+        )
+    return _result(_REVENUE, ours, theirs, detail, agrees=agrees)
 
 
 def voice_cost(posthog, openai):
     detail = _unavailable(("OpenAI Costs API bucket", openai), ("PostHog voice cost", posthog))
-    ours, incomplete = posthog if posthog is not None else (None, 0)
+    ours, incomplete, uncertain_day = posthog if posthog is not None else (None, 0, False)
     if incomplete:
         detail = f"{detail}. " if detail else ""
         label = "voice close" if incomplete == 1 else "voice closes"
         detail += f"{incomplete:,} {label} lacked pricing from reported GPT-Live usage."
+        ours = None
+    elif uncertain_day:
+        detail = "Voice session billing cannot be assigned to a UTC day."
         ours = None
     return _result(
         _COST,
@@ -94,14 +113,15 @@ def voice_seconds(accounts, posthog):
     resets = {uid: _RESET_SECONDS.get(sha256(uid.encode()).hexdigest(), 0) for uid in comparable}
     if any(comparable[uid] < seconds for uid, seconds in resets.items()):
         return _result(_SECONDS, ours, None, "PostHog voice history does not cover a recorded trial reset.")
-    adjustment = sum(resets.values())
-    theirs = sum(comparable.values()) - adjustment
-    return _result(
-        _SECONDS,
-        ours,
-        theirs,
-        f"DynamoDB vs PostHog for current Spark accounts, including team. Removed {adjustment:,} reset seconds from PostHog.",
+    adjusted = {uid: seconds - resets[uid] for uid, seconds in comparable.items()}
+    theirs = sum(adjusted.values())
+    mismatches = sum(account["voice_s"] != adjusted[account["user_id"]] for account in accounts)
+    detail = (
+        f"DynamoDB and PostHog voice seconds differ for {mismatches:,} current Spark accounts after resets."
+        if mismatches
+        else f"DynamoDB vs PostHog for current Spark accounts, including team. Removed {sum(resets.values()):,} reset seconds from PostHog."
     )
+    return _result(_SECONDS, ours, theirs, detail, agrees=not mismatches)
 
 
 def outside_accounts(accounts, history):
@@ -110,10 +130,7 @@ def outside_accounts(accounts, history):
     if detail:
         return _result(_ACCOUNTS, ours, None, detail)
 
-    first_seen, created_by_user, deleted_by_uuid = history
-    if first_seen is None and accounts:
-        return _result(_ACCOUNTS, ours, None, "PostHog has no observed account creation baseline.")
-
+    created_by_user, deleted_by_uuid = history
     # Person deletion generally also purges the creation event. Match the personless tombstone only against retained
     # creations, so a purged creation is not subtracted twice.
     users = {
@@ -124,14 +141,17 @@ def outside_accounts(accounts, history):
     legacy = {
         account["user_id"]
         for account in accounts
-        if account["user_id"] not in users and account["created"] < first_seen
+        if account["user_id"] not in created_by_user and account["created"] < _ACCOUNT_EVENT_ROLLOUT
     }
-    return _result(
-        _ACCOUNTS,
-        ours,
-        len(users | legacy),
-        f"DynamoDB vs PostHog current outside accounts. Included {len(legacy):,} accounts predating observed creation events.",
+    ours_ids = {account["user_id"] for account in accounts}
+    theirs_ids = users | legacy
+    agrees = ours_ids == theirs_ids
+    detail = (
+        f"DynamoDB vs PostHog current outside accounts. Included {len(legacy):,} accounts predating the telemetry rollout."
+        if agrees
+        else "DynamoDB and PostHog outside account identities differ after applying the rollout baseline."
     )
+    return _result(_ACCOUNTS, ours, len(theirs_ids), detail, agrees=agrees)
 
 
 def dev_events(counts):
@@ -162,32 +182,57 @@ def _window(start, end):
 
 async def _revenue_events(start, end):
     payment_amount = "toFloatOrNull(toString(properties.amount_usd))"
-    cents, incomplete = _single_row(
+    payments, refunds, incomplete = _single_row(
         await posthog_admin.hogql(f"""
         select
-          sum(if(event = 'payment_succeeded', 1, -1) * round({payment_amount} * 100)),
+          sumIf(round({payment_amount} * 100), event = 'payment_succeeded'),
+          sumIf(round({payment_amount} * 100), event = 'refund_issued'),
           countIf({payment_amount} is null)
         from events
         where {_PROD} and {_window(start, end)}
           and event in ('payment_succeeded', 'refund_issued')
         """)
     )
-    return float(cents or 0) / 100 if not incomplete else None
+    return (int(payments or 0), int(refunds or 0)) if not incomplete else None
 
 
-async def _voice_cost_events(start, end):
-    # The Phase 2 producer uses this marker only when OpenAI reports the final active and standby seconds.
-    amount = "toFloatOrNull(toString(properties.cost_usd))"
-    usage = f"coalesce(toString(properties.priced), '') = 'usage' and {amount} is not null"
-    cost, incomplete = _single_row(
-        await posthog_admin.hogql(f"""
-        select sumIf({amount}, {usage}) as usage_cost,
-          count() - countIf({usage}) as usage_count_missing
+def _voice_session_cost(rows, start, end):
+    cost, incomplete, uncertain_day = 0.0, 0, False
+    for closed, opened, seconds, amount, priced, capacity_rejected in rows:
+        if (capacity_rejected or priced == "usage") and seconds == 0 and amount == 0:
+            continue
+        known_start = opened is not None and 0 < opened <= closed
+        if closed >= end:
+            # An early next-day close without start provenance may have billed prior-day seconds.
+            if (known_start and opened < end) or (not known_start and closed < end + _VOICE_CLOSE_LOOKAHEAD):
+                uncertain_day = True
+        elif priced != "usage" or amount is None or not math.isfinite(amount) or amount < 0:
+            incomplete += 1
+        elif not known_start or opened < start:
+            uncertain_day = True
+        else:
+            cost += amount
+    return round(cost, 8), incomplete, uncertain_day
+
+
+async def _voice_cost_events(start, end, observed_through):
+    # usage is reserved by the producer for final active / standby seconds reported by OpenAI.
+    # No provider apportionment is exposed for a single session straddling UTC midnight.
+    rows = await posthog_admin.hogql(f"""
+        select toUnixTimestamp(timestamp),
+          toIntOrNull(toString(properties.session_started_at)),
+          toIntOrNull(toString(properties.seconds)),
+          toFloatOrNull(toString(properties.cost_usd)),
+          coalesce(toString(properties.priced), ''),
+          lower(coalesce(toString(properties.capacity_rejected), '')) in ('true', '1')
         from events
-        where {_PROD} and {_window(start, end)} and event = 'voice_session_ended'
+        where {_PROD} and {_window(start, observed_through)} and event = 'voice_session_ended'
+        limit {_ROW_CAP}
         """)
-    )
-    return round(float(cost or 0), 8), int(incomplete)
+    if rows is None or len(rows) >= _ROW_CAP:
+        return None
+    cost, incomplete, uncertain_day = _voice_session_cost(rows, start, end)
+    return cost, incomplete, uncertain_day or observed_through < end + _VOICE_CLOSE_LOOKAHEAD
 
 
 async def _voice_history():
@@ -206,7 +251,7 @@ async def _voice_history():
 async def _account_history(account_rows):
     rows = await posthog_admin.hogql(f"""
         select event, if(event = 'account_created', distinct_id, toString(uuid)) as identity,
-          toUnixTimestamp(min(timestamp)), toUnixTimestamp(max(timestamp))
+          toUnixTimestamp(max(timestamp))
         from events
         where {_PROD} and ((event = 'account_created' and {_CLERK}) or event = 'account_deleted')
         group by event, identity
@@ -215,15 +260,13 @@ async def _account_history(account_rows):
     if rows is None or len(rows) >= _ROW_CAP:
         return None
     emails = {row["user_id"]: row.get("email") or "" for row in account_rows or []}
-    first_seen, created, deleted = None, {}, {}
-    for event, identity, first, last in rows:
+    created, deleted = {}, {}
+    for event, identity, last in rows:
         if event == "account_deleted":
             deleted[identity] = int(last)
-        else:
-            first_seen = int(first) if first_seen is None else min(first_seen, int(first))
-            if not spark_accounts.is_team(identity, email=emails.get(identity, "")):
-                created[identity] = int(last)
-    return first_seen, created, deleted
+        elif not spark_accounts.is_team(identity, email=emails.get(identity, "")):
+            created[identity] = int(last)
+    return created, deleted
 
 
 async def _environment_events(start, end):
@@ -233,7 +276,7 @@ async def _environment_events(start, end):
         select countIf({environment} not in ('prod', '')) as explicit_dev,
           countIf({environment} = '') as missing_environment
         from events
-        where {_SPARK} and {_window(start, end)}
+        where ({_SPARK} or event = 'spark_download_clicked') and {_window(start, end)}
         """)
     )
     return int(tagged), int(missing)
@@ -295,7 +338,7 @@ async def run_checks(now: datetime) -> dict:
         stripe = tasks.create_task(_source("Stripe", spark_money.stripe_facts(now)))
         openai = tasks.create_task(_source("OpenAI", _openai_voice_cost(start, end, day)))
         paid = tasks.create_task(posthog("PostHog revenue", _revenue_events, start, end))
-        cost = tasks.create_task(posthog("PostHog voice cost", _voice_cost_events, start, end))
+        cost = tasks.create_task(posthog("PostHog voice cost", _voice_cost_events, start, end, int(now.timestamp())))
         seconds = tasks.create_task(posthog("PostHog voice seconds", _voice_history))
         accounts = tasks.create_task(history(accounts_task))
         dev = tasks.create_task(posthog("PostHog environment", _environment_events, start, end))

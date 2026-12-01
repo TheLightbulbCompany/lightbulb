@@ -748,6 +748,11 @@ async def forget(user_id: str, sessions) -> None:
     await spark_store.forget_account(user_id)  # a failure raises: the caller keeps the row and retries
 
 
+_CONSENT_ACCOUNT = (
+    "attribute_exists(user_id) AND attribute_not_exists(os_deleted_at) AND attribute_not_exists(clerk_deleted)"
+)
+
+
 async def _set_opt_out(user_id: str, at: int, *, require_write: bool = False) -> bool:
     """Mark the person's users row `os_analytics_off`; a person with no row gets none. `at` is when
     the request arrived (ns): the row keeps the newest choice in `os_analytics_at`, and a write older than it
@@ -759,8 +764,8 @@ async def _set_opt_out(user_id: str, at: int, *, require_write: bool = False) ->
             get_table("users").update_item,
             Key={"user_id": user_id},
             UpdateExpression="SET os_analytics_at = :at, os_analytics_off = :t, os_analytics_withdrawn_at = :at",
-            ConditionExpression="attribute_exists(user_id)"
-            " AND (attribute_not_exists(os_analytics_at) OR os_analytics_at <= :at)",
+            ConditionExpression=_CONSENT_ACCOUNT
+            + " AND (attribute_not_exists(os_analytics_at) OR os_analytics_at <= :at)",
             ExpressionAttributeValues={":at": at, ":t": True},
             ReturnValuesOnConditionCheckFailure="ALL_OLD",
         )
@@ -777,6 +782,8 @@ async def _set_opt_out(user_id: str, at: int, *, require_write: bool = False) ->
             if require_write:
                 raise
             return True
+        if "os_deleted_at" in item or "clerk_deleted" in item:
+            return False
         if not item.get("os_analytics_off"):
             # A newer enable won. Remember the earlier withdrawal without changing the current choice.
             try:
@@ -784,7 +791,7 @@ async def _set_opt_out(user_id: str, at: int, *, require_write: bool = False) ->
                     get_table("users").update_item,
                     Key={"user_id": user_id},
                     UpdateExpression="SET os_analytics_withdrawn_at = :at",
-                    ConditionExpression="attribute_exists(user_id) AND attribute_not_exists(os_analytics_off)"
+                    ConditionExpression=_CONSENT_ACCOUNT + " AND attribute_not_exists(os_analytics_off)"
                     " AND (attribute_not_exists(os_analytics_withdrawn_at) OR os_analytics_withdrawn_at < :at)",
                     ExpressionAttributeValues={":at": at},
                 )
@@ -814,7 +821,7 @@ async def clear_opt_out(user_id: str, at: int, *, require_write: bool = False) -
             Key=key,
             UpdateExpression="SET os_analytics_withdrawn_at = os_analytics_at, os_analytics_at = :at"
             " REMOVE os_analytics_off",
-            ConditionExpression=f"({needs_copy}) AND os_analytics_at < :at",
+            ConditionExpression=f"{_CONSENT_ACCOUNT} AND ({needs_copy}) AND os_analytics_at < :at",
             ExpressionAttributeValues=values,
         )
         return
@@ -831,7 +838,7 @@ async def clear_opt_out(user_id: str, at: int, *, require_write: bool = False) -
             users.update_item,
             Key=key,
             UpdateExpression="SET os_analytics_at = :at REMOVE os_analytics_off",
-            ConditionExpression=f"attribute_exists(user_id) AND NOT ({needs_copy})"
+            ConditionExpression=f"{_CONSENT_ACCOUNT} AND NOT ({needs_copy})"
             " AND (attribute_not_exists(os_analytics_at) OR os_analytics_at < :at)",
             ExpressionAttributeValues=values,
             ReturnValuesOnConditionCheckFailure="ALL_OLD",
@@ -840,6 +847,8 @@ async def clear_opt_out(user_id: str, at: int, *, require_write: bool = False) -
         code = e.response.get("Error", {}).get("Code")
         if code == "ConditionalCheckFailedException":
             item = e.response.get("Item") or {}
+            if "os_deleted_at" in item or "clerk_deleted" in item:
+                return
             # A newer choice supersedes this request. Otherwise a concurrent withdrawal
             # may have made the guarded update unsafe, so the caller can retry.
             if item and int(item.get("os_analytics_at", {}).get("N", "0")) >= at:

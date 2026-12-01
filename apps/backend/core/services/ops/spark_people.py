@@ -407,7 +407,7 @@ def _task(root: dict, spans: list[dict]) -> dict:
     }
 
 
-def parse_object(raw: bytes, object_id: str, cutoff_ns: int = 0) -> list[dict]:
+def parse_object(raw: bytes, object_id: str) -> list[dict]:
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
             body = stream.read(MAX_BYTES + 1)
@@ -425,31 +425,22 @@ def parse_object(raw: bytes, object_id: str, cutoff_ns: int = 0) -> list[dict]:
             ]
             if not spans:
                 raise ValueError("empty export")
-            # Older exports can contain upload-time fallbacks indistinguishable from collection times.
-            # After a withdrawal, require provenance for every span in the returned trace.
             tasks.extend(
                 _task(span, spans)
                 for span in spans
-                if span["name"] == "invoke_agent spark"
-                and not span.get("parentSpanId")
-                and (
-                    not cutoff_ns
-                    or all(
-                        _fields(part.get("attributes", [])).get("spark.collection_time_known", {}).get("boolValue")
-                        is True
-                        and int(part["startTimeUnixNano"]) > cutoff_ns
-                        for part in spans
-                        if part["traceId"] == span["traceId"]
-                    )
-                )
+                if span["name"] == "invoke_agent spark" and not span.get("parentSpanId")
             )
         return tasks
     except (OSError, EOFError, zlib.error, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         # Object keys have UUIDs, since a corrupt body cannot supply a task ID.
-        return [] if cutoff_ns else [{"task_id": object_id, "error": "unreadable"}]
+        return [{"task_id": object_id, "error": "unreadable"}]
 
 
 def _read_object(key: str, cutoff_ns: int = 0) -> list[dict]:
+    # Every task root currently comes from a client upload. Neither its wall clock
+    # nor S3 arrival proves when the task was collected relative to consent.
+    if cutoff_ns:
+        return []
     object_id = key.rsplit("/", 1)[-1].removesuffix(".jsonl.gz")
     try:
         response = spark_store._client().get_object(Bucket=spark_store.store_bucket(), Key=key)
@@ -457,13 +448,13 @@ def _read_object(key: str, cutoff_ns: int = 0) -> list[dict]:
             raw = stream.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError("invalid trace size")
-        return parse_object(raw, object_id, cutoff_ns)
+        return parse_object(raw, object_id)
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "NoSuchKey":
             raise
-        return [] if cutoff_ns else [{"task_id": object_id, "error": "missing"}]
+        return [{"task_id": object_id, "error": "missing"}]
     except ValueError:
-        return [] if cutoff_ns else [{"task_id": object_id, "error": "unreadable"}]
+        return [{"task_id": object_id, "error": "unreadable"}]
 
 
 def _list(prefix: str, limit: int, **options) -> dict:

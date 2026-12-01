@@ -169,7 +169,7 @@ async def test_trace_reads_and_cached_sample_exclude_pre_consent_and_uncertain_u
     start = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()) * 1000
     row = {"user_id": user, "os_analytics_at": start * 1_000_000}
 
-    def upload(task_id, created, step_at, *, legacy=False):
+    def upload(task_id, created, step_at, *, old_clock_marker=False):
         task = {
             "id": task_id,
             "status": "failed",
@@ -179,18 +179,21 @@ async def test_trace_reads_and_cached_sample_exclude_pre_consent_and_uncertain_u
         if created is not None:
             task["createdAt"] = created
         turns, steps = spark_store.log_rows(user, "fixture", {"task": task}, "all", (start + 5000) * 1000, {})
-        if legacy:
-            for step in steps:
-                step.pop("collection_time_known", None)
-        return gzip.compress(json.dumps(spark_traces.to_otlp(turns, steps)[0]).encode())
+        export = spark_traces.to_otlp(turns, steps)[0]
+        if old_clock_marker:
+            for resource in export["resourceSpans"]:
+                for scope in resource["scopeSpans"]:
+                    for span in scope["spans"]:
+                        span["attributes"].append({"key": "spark.collection_time_known", "value": {"boolValue": True}})
+        return gzip.compress(json.dumps(export).encode())
 
     objects = {
         prefix + "old": upload("dlg_0000000001", start + 100, start + 200),
         prefix + "disabled": upload("dlg_0000000002", start + 1500, start + 1600),
         prefix + "uncertain": upload("dlg_0000000003", None, start + 3100),
-        prefix + "fresh": upload("dlg_0000000004", start + 3000, start + 3100),
+        prefix + "fast-client-clock": upload("dlg_0000000004", start + 3000, start + 3100, old_clock_marker=True),
         prefix + "old-step": upload("dlg_0000000005", start + 3000, start + 100),
-        prefix + "legacy": upload("dlg_0000000006", start + 3000, start + 3100, legacy=True),
+        prefix + "legacy": upload("dlg_0000000006", start + 3000, start + 3100),
     }
     files = [{"Key": key, "LastModified": datetime.now(timezone.utc)} for key in objects]
     client = Mock()
@@ -202,18 +205,19 @@ async def test_trace_reads_and_cached_sample_exclude_pre_consent_and_uncertain_u
     monkeypatch.setattr(spark_people, "_tool_cache", {})
 
     assert len((await spark_people.top_tools(include_team))["tools"]) == len(objects)
+    assert len((await spark_people.traces(user, day))["tasks"]) == len(objects)
     row.update(os_analytics_withdrawn_at=(start + 1000) * 1_000_000, os_analytics_at=(start + 2000) * 1_000_000)
-    expected = [{"name": "dlg_0000000004", "count": 1}]
-    assert (await spark_people.top_tools(include_team))["tools"] == expected
     client.get_object.reset_mock()
-    assert (await spark_people.top_tools(include_team))["tools"] == expected
+    assert (await spark_people.top_tools(include_team))["tools"] == []
+    assert (await spark_people.top_tools(include_team))["tools"] == []
     client.get_object.assert_not_called()
 
     consent = await spark_people.trace_consent(user, include_team)
     result = await spark_people.traces(user, day, cutoff_ns=consent.cutoff_ns)
-    assert [task["task_id"] for task in result["tasks"]] == ["dlg_0000000004"]
+    assert result["tasks"] == []
     result = await spark_people.traces(user, day, "dlg_0000000001", exact_upload=True, cutoff_ns=consent.cutoff_ns)
     assert result["tasks"] == []
+    client.get_object.assert_not_called()
 
 
 async def test_person_events_use_the_environment_and_bind_the_cursor(monkeypatch):
@@ -356,9 +360,7 @@ async def test_trace_survives_a_file_deleted_after_listing(monkeypatch):
 
     client.get_object.side_effect = get_object
     monkeypatch.setattr(spark_people.spark_store, "_client", lambda: client)
-    monkeypatch.setattr(
-        spark_people, "parse_object", lambda raw, obj, cutoff_ns: [{"task_id": "task_kept", "spans": []}]
-    )
+    monkeypatch.setattr(spark_people, "parse_object", lambda raw, obj: [{"task_id": "task_kept", "spans": []}])
 
     result = await spark_people.traces("user_Test", day, "task_kept", exact_upload=True)
     assert {task["task_id"]: task.get("error") for task in result["tasks"]} == {

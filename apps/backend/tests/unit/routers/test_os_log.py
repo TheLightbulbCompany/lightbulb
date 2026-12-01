@@ -227,7 +227,6 @@ async def test_a_typed_line_row(store):
     assert first == {
         "row_id": str(uuid.uuid5(spark_events.NS, f"user_a:{INSTALL}:ln_1")),
         "ts": (NOW_MS - 1000) * 1000,
-        "collection_time_known": True,
         "user_id": "user_a",
         "session_id": SESSION,
         "task_id": TASK,
@@ -271,7 +270,6 @@ async def test_task_and_step_rows(store):
     assert head == {
         "row_id": str(uuid.uuid5(spark_events.NS, f"user_a:{TASK}:0")),
         "ts": (NOW_MS - 5000) * 1000,
-        "collection_time_known": True,
         "user_id": "user_a",
         "task_id": TASK,
         "session_id": SESSION,
@@ -293,7 +291,6 @@ async def test_task_and_step_rows(store):
     assert one == {
         "row_id": str(uuid.uuid5(spark_events.NS, f"user_a:{TASK}:1")),
         "ts": (NOW_MS - 500) * 1000,
-        "collection_time_known": True,
         "user_id": "user_a",
         "task_id": TASK,
         "session_id": SESSION,
@@ -462,7 +459,7 @@ async def test_an_old_app_body_still_stores_the_expected_row_fields(store):
     await post(payload(task=task("failed", steps=[step()])))
     assert set(store.steps[1]) == {
         "row_id", "ts", "user_id", "task_id", "session_id", "source", "automation_id", "step_no", "kind", "tool",
-        "app", "input", "result", "ok", "ms", "status", "text_kept", "platform", "app_version", "collection_time_known",
+        "app", "input", "result", "ok", "ms", "status", "text_kept", "platform", "app_version",
     }  # fmt: skip
 
 
@@ -484,7 +481,6 @@ async def test_a_future_client_time_is_clamped_to_server_now(store):
     after = time.time_ns() // 1000
     for r in store.turns + store.steps:
         assert before <= r["ts"] <= after
-        assert r["collection_time_known"] is False
 
 
 @pytest.mark.parametrize("at", [None, 0, -5, 12345])
@@ -492,7 +488,6 @@ async def test_a_missing_or_absurd_client_time_is_server_now(store, at):
     before = time.time_ns() // 1000
     await post(payload(typed=[line(at=at)]))
     assert before <= store.turns[0]["ts"] <= time.time_ns() // 1000
-    assert store.turns[0]["collection_time_known"] is False
 
 
 async def test_step_order_is_by_number_not_time(store):

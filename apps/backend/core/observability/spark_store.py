@@ -129,10 +129,6 @@ def _ms(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _DAY_MS else None
 
 
-def _collection_time_known(client_ms: object, now_us: int) -> bool:
-    return type(client_ms) is int and _SINCE_2020_MS <= client_ms <= now_us // 1000
-
-
 def _ts(client_ms: object, now_us: int, default: int) -> int:
     """Epoch microseconds, never later than the server's clock: deletion by time must not miss a row because a
     client clock runs fast. A missing or absurd (before 2020) client time is `default`."""
@@ -182,7 +178,6 @@ def log_rows(user_id: str, install_id: str, body: dict, scope: str, now_us: int,
             {
                 "row_id": str(uuid.uuid5(spark_events.NS, f"{user_id}:{install_id}:{ln['id']}")),
                 "ts": _ts(ln.get("at"), now_us, now_us),
-                "collection_time_known": _collection_time_known(ln.get("at"), now_us),
                 "user_id": user_id,
                 "session_id": _pat(ln.get("sessionId"), _SESSION),
                 "task_id": _pat(ln.get("taskId"), spark_events.TASK_ID),
@@ -219,7 +214,6 @@ def log_rows(user_id: str, install_id: str, body: dict, scope: str, now_us: int,
         row(
             0,
             ts=started,
-            collection_time_known=_collection_time_known(t.get("createdAt"), now_us),
             kind="task",
             input=_fit(t.get("request"), LOG_TEXT_MAX, keep_end=True) if keep else None,
             result=_fit(t.get("answer"), LOG_TEXT_MAX) if keep else None,
@@ -247,7 +241,6 @@ def log_rows(user_id: str, install_id: str, body: dict, scope: str, now_us: int,
             row(
                 n,
                 ts=_ts(st.get("at"), now_us, started),
-                collection_time_known=_collection_time_known(st.get("at"), now_us),
                 kind=st["kind"],
                 tool=_pat(st.get("tool"), _LABEL),
                 app=scrub(st["app"][:48]) if isinstance(st.get("app"), str) and st["app"] else None,
@@ -372,7 +365,7 @@ async def _row(user_id: str) -> dict | None:
             await run_in_thread(
                 get_table("users").get_item,
                 Key={"user_id": user_id},
-                ProjectionExpression="user_id, os_analytics_off, os_analytics_at, os_analytics_withdrawn_at, os_deleted_at, created_at",
+                ProjectionExpression="user_id, os_analytics_off, os_analytics_at, os_analytics_withdrawn_at, os_deleted_at, clerk_deleted, created_at",
                 ConsistentRead=True,
             )
         ).get("Item") or {}
@@ -386,6 +379,17 @@ async def allowed(user_id: str) -> bool:
     read, never cached; an error reads False."""
     item = await _row(user_id)
     return bool(item) and not item.get("os_analytics_off") and not item.get("os_deleted_at")
+
+
+async def event_allowed(user_id: str, *, consent_change: bool) -> bool:
+    """Consent events can pass while analytics is off. Deleted accounts cannot send either kind."""
+    item = await _row(user_id)
+    return (
+        item is not None
+        and "os_deleted_at" not in item
+        and "clerk_deleted" not in item
+        and (consent_change or not item.get("os_analytics_off"))
+    )
 
 
 async def opted_out(user_id: str) -> bool:

@@ -654,7 +654,8 @@ async def _link_install(user_id: str, install_id: str) -> bool:
             _table().update_item,
             Key={"user_id": user_id},
             UpdateExpression="ADD os_install_ids :iid",
-            ConditionExpression="attribute_exists(user_id) AND (attribute_not_exists(os_install_ids) OR "
+            ConditionExpression="attribute_exists(user_id) AND attribute_not_exists(os_deleted_at)"
+            " AND attribute_not_exists(clerk_deleted) AND (attribute_not_exists(os_install_ids) OR "
             "(NOT contains(os_install_ids, :one) AND size(os_install_ids) < :cap))",
             ExpressionAttributeValues={":iid": {install_id}, ":one": install_id, ":cap": INSTALL_IDS_MAX},
             ReturnValuesOnConditionCheckFailure="ALL_OLD",
@@ -664,7 +665,12 @@ async def _link_install(user_id: str, install_id: str) -> bool:
             logger.warning("os install link not written: %s", e.response["Error"]["Code"])
             return False
         old = e.response.get("Item")  # low-level shape; absent when the person has no row yet
-        return bool(old) and install_id not in old.get("os_install_ids", {}).get("SS", [])
+        return (
+            bool(old)
+            and "os_deleted_at" not in old
+            and "clerk_deleted" not in old
+            and install_id not in old.get("os_install_ids", {}).get("SS", [])
+        )
     except BotoCoreError:
         return False
     return True
@@ -706,7 +712,10 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
     if body.get("event") == "problem_raised" and body.get("crashId") is not None:
         return Response(status_code=204)  # The initial durable format has no account or consent scope.
     ack = Response(status_code=204)
-    if auth and body.get("event") == "analytics_optout_set":  # privacy: never lost to the rate limit
+    consent_change = body.get("event") == "analytics_optout_set"
+    if auth and not consent_change and not await spark_store.event_allowed(auth.user_id, consent_change=False):
+        return ack
+    if auth and consent_change:  # privacy: never lost to the rate limit
         on = spark_events.allowed_properties("analytics_optout_set", body.get("properties")).get("on")
         if on is not None:
             write = os_voice.clear_opt_out if on else os_voice.stop_transcripts
@@ -718,16 +727,19 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
                 ack.headers["spark-consent-ack"] = "1"
             else:
                 os_voice.spawn(write(auth.user_id, opt_at))
-    if auth and body.get("event") != "analytics_optout_set" and await spark_store.opted_out(auth.user_id):
-        return ack
     if _unreleased(body):  # after the opt-out above; a 204 like any dropped event, so the app's gates behave the same
         put_metric("spark_events.dropped_no_release_version")
         return ack
     if (not auth and not _PER_IP.allow(_extract_caller_ip(request))) or not _PER_ID.allow(distinct_id):
         return ack
     try:
-        if auth and await _link_install(auth.user_id, install_id):
-            product_analytics.alias_product_person(person_id=auth.user_id, anonymous_id=install_id)
+        if auth:
+            linked = await _link_install(auth.user_id, install_id)
+            # Deletion can win during the install write, including when the install was already linked.
+            if not await spark_store.event_allowed(auth.user_id, consent_change=consent_change):
+                return ack
+            if linked:
+                product_analytics.alias_product_person(person_id=auth.user_id, anonymous_id=install_id)
         event = body.get("event")
         if isinstance(event, str) and event in spark_events.APP_EVENTS:
             props = spark_events.allowed_properties(event, body.get("properties"))

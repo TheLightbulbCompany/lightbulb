@@ -5,6 +5,7 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import boto3
 import pytest
@@ -291,6 +292,43 @@ async def _settle():
     await asyncio.gather(
         *(t for t in os_voice._BACKGROUND if t.get_loop() is asyncio.get_running_loop())
     )  # another test's loop may have left one behind
+
+
+@pytest.mark.parametrize("platform", ["mac", "windows"])
+@pytest.mark.parametrize("on", [False, True])
+async def test_consent_event_cannot_mutate_clerk_tombstone(on, platform, ph, ddb, monkeypatch):
+    purge = AsyncMock()
+    monkeypatch.setattr(os_voice, "_purge_transcripts", purge)
+    tombstone = {"user_id": A.user_id, "os_deleted_at": 123, "clerk_deleted": True}
+    ddb.put_item(Item=tombstone)
+
+    assert (await send("analytics_optout_set", {"on": on}, A, platform=platform)).status_code == 204
+    await _settle()
+    assert ddb.get_item(Key={"user_id": A.user_id}, ConsistentRead=True)["Item"] == tombstone
+    assert ph.aliases == ph.captures == []
+    purge.assert_not_awaited()
+
+
+@pytest.mark.parametrize("event", ["app_opened", "analytics_optout_set"])
+@pytest.mark.parametrize("link_first", [False, True])
+async def test_event_loses_race_to_tombstone_while_linking(event, link_first, ph, ddb, monkeypatch):
+    ddb.put_item(Item={"user_id": A.user_id})
+    tombstone = {"user_id": A.user_id, "os_deleted_at": 123, "clerk_deleted": True}
+    link = os_router._link_install
+
+    async def link_during_delete(user_id, install_id):
+        if link_first:
+            linked = await link(user_id, install_id)
+            ddb.put_item(Item=tombstone)
+            return linked
+        ddb.put_item(Item=tombstone)
+        return await link(user_id, install_id)
+
+    monkeypatch.setattr(os_router, "_link_install", link_during_delete)
+    assert (await send(event, {"on": False}, A)).status_code == 204
+    await _settle()
+    assert ddb.get_item(Key={"user_id": A.user_id}, ConsistentRead=True)["Item"] == tombstone
+    assert ph.aliases == ph.captures == []
 
 
 async def test_signed_in_optout_stops_transcripts(ph, ddb, stopped):

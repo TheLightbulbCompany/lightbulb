@@ -82,19 +82,33 @@ _UTC_WEEK = "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)"
 
 def _internal_filter(excluded_ids: frozenset[str] | None = None) -> str:
     """Exclude team and test accounts by person, including any aliased pre-sign-in events."""
-    email_filter = (
+    filters = [
         "person_id not in (select id from persons "
         "where endsWith(lower(toString(properties.email)), '@thelightbulb.company'))"
-    )
+    ]
     if excluded_ids is None:
         excluded_ids = settings.spark_internal_user_ids
     ids = sorted(i for i in excluded_ids if _SAFE_ID.fullmatch(i))
-    if not ids:
-        return email_filter
-    id_list = ", ".join(repr(i) for i in ids)
     # The direct distinct ID also covers events whose person mapping has not reached PostHog yet.
-    id_filter = f"person_id not in (select person_id from person_distinct_ids where distinct_id in ({id_list}))"
-    return f"distinct_id not in ({id_list}) and {id_filter} and {email_filter}"
+    if ids:
+        id_list = ", ".join(repr(i) for i in ids)
+        filters.extend(
+            (
+                f"distinct_id not in ({id_list})",
+                f"person_id not in (select person_id from person_distinct_ids where distinct_id in ({id_list}))",
+            )
+        )
+    if historical_hashes := spark_accounts.historical_test_id_hashes():
+        # HogQL SHA256 returns lowercase hex, matching hashlib.sha256().hexdigest().
+        hash_list = ", ".join(repr(digest) for digest in sorted(historical_hashes))
+        filters.extend(
+            (
+                f"SHA256(distinct_id) not in ({hash_list})",
+                "person_id not in (select person_id from person_distinct_ids "
+                f"where SHA256(distinct_id) in ({hash_list}))",
+            )
+        )
+    return " and ".join(filters)
 
 
 def _account_filter() -> str:

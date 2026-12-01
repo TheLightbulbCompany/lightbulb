@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -112,6 +113,52 @@ def test_build_queries_team_skips_internal_filter(monkeypatch):
         assert excluded in query, name
         assert excluded not in including_team[name], name
         assert "properties.environment = 'prod'" in including_team[name], name
+
+
+def test_historical_test_account_hashes_filter_every_prod_query_and_invite_referrers(monkeypatch):
+    monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
+    monkeypatch.setattr(sm.settings, "SPARK_INTERNAL_USER_IDS", "")
+    monkeypatch.setattr(sm.settings, "PLATFORM_ADMIN_USER_IDS", "")
+    hashes = sm.spark_accounts.historical_test_id_hashes()
+    assert len(hashes) == 2
+    assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in hashes)
+    hash_values = ", ".join(repr(digest) for digest in sorted(hashes))
+    direct = f"SHA256(distinct_id) not in ({hash_values})"
+    aliases = (
+        f"person_id not in (select person_id from person_distinct_ids where SHA256(distinct_id) in ({hash_values}))"
+    )
+    queries = sm.build_queries()
+    for name, query in queries.items():
+        assert direct in query, name
+        assert aliases in query, name
+    referrer_lookup = queries["invites"].split(
+        "left join (select person_id, distinct_id from person_distinct_ids where "
+    )[1]
+    referrer_lookup = referrer_lookup.split(") as d on d.distinct_id = f.ref")[0]
+    assert direct in referrer_lookup and aliases in referrer_lookup
+
+    assert all("SHA256(distinct_id)" not in query for query in sm.build_queries(include_team=True).values())
+    monkeypatch.setattr(sm.settings, "ENVIRONMENT", "dev")
+    assert all("SHA256(distinct_id)" not in query for query in sm.build_queries().values())
+
+
+def test_historical_test_account_rows_excluded_without_passing_raw_user_ids_to_posthog(monkeypatch):
+    user_id = "user_synthetic_historical_test"
+    digest = sha256(user_id.encode()).hexdigest()
+    install_id = "ba81e000-370c-412c-8442-aaaabbbbcccc"
+    row = {"user_id": user_id, "os_created_at": 1000, "os_install_ids": {install_id}}
+    monkeypatch.setattr(sm.spark_accounts, "_HISTORICAL_TEST_ID_HASHES", frozenset({digest}))
+    monkeypatch.setattr(sm.settings, "SPARK_INTERNAL_USER_IDS", "")
+    monkeypatch.setattr(sm.settings, "PLATFORM_ADMIN_USER_IDS", "")
+    monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
+
+    assert sm.spark_accounts.accounts_from_rows([row], 1001) == []
+    assert len(sm.spark_accounts.accounts_from_rows([row], 1001, include_team=True)) == 1
+    assert sm.spark_accounts.excluded_distinct_ids([row]) == {install_id}
+
+    monkeypatch.setattr(sm.settings, "ENVIRONMENT", "dev")
+    assert len(sm.spark_accounts.accounts_from_rows([row], 1001)) == 1
+    assert sm.spark_accounts.excluded_distinct_ids([row]) == set()
 
 
 @pytest.mark.asyncio

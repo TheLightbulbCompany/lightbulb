@@ -9,7 +9,13 @@ NOW = 2_000
 
 
 def row(user_id, **fields):
-    return {"user_id": user_id, "os_created_at": Decimal(1_000), "os_trial_ends_at": Decimal(3_000), **fields}
+    return {
+        "user_id": user_id,
+        "os_created_at": Decimal(1_000),
+        "os_trial_started_at": Decimal(1_000),
+        "os_trial_ends_at": Decimal(3_000),
+        **fields,
+    }
 
 
 @pytest.fixture
@@ -49,7 +55,7 @@ async def test_accounts_exclude_team_test_and_deleted(scan, monkeypatch, include
                     row("user_example_admin", email="admin@example.test"),
                     row("user_example_deleted_test"),
                     row("user_example_e2e", email="e2e@TheLightbulb.Company"),
-                    row("user_example_deleted", os_deleted_at=Decimal(1_500)),
+                    {"user_id": "user_example_deleted", "os_deleted_at": Decimal(1_500)},
                     {"user_id": "user_example_clerk_only", "created_at": Decimal(1_000)},
                     row("user_example_public", email="public@example.test"),
                 ]
@@ -61,6 +67,28 @@ async def test_accounts_exclude_team_test_and_deleted(scan, monkeypatch, include
     if include_team:
         expected[:0] = ["user_example_team", "user_example_admin", "user_example_deleted_test", "user_example_e2e"]
     assert [account["user_id"] for account in await spark_accounts.accounts(NOW, include_team)] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("subscription", "status", "paying"),
+    [({}, "ended", False), ({"os_subscription_status": "active"}, "active", True)],
+)
+async def test_accounts_includes_recreated_account_without_a_second_trial(scan, subscription, status, paying):
+    item = {
+        "user_id": "user_example_recreated",
+        "os_deleted_at": Decimal(1_000),
+        "os_created_at": Decimal(1_500),
+        "os_trial_ends_at": Decimal(1_500),
+        **subscription,
+    }
+    scan([{"Items": [item]}])
+
+    [recreated] = await spark_accounts.accounts(NOW)
+
+    assert recreated["status"] == status
+    assert recreated["trial_ends"] == 1_500
+    assert recreated["paying"] is paying
 
 
 @pytest.mark.asyncio
@@ -115,6 +143,24 @@ async def test_accounts_exposes_paywall_status_and_billing_fact(scan, fields, st
             "paying": paying,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_accounts_gives_an_unstarted_trial_its_full_deadline_and_earned_days(scan):
+    item = {
+        "user_id": "user_example_pending",
+        "os_created_at": Decimal(1_000),
+        "os_trial_ends_at": Decimal(605_800),
+        "os_referral_days": Decimal(1),
+        "os_invite_bonus_days": Decimal(1),
+    }
+    scan([{"Items": [item]}])
+
+    [pending] = await spark_accounts.accounts(700_000)
+
+    assert pending["status"] == "trial"
+    assert pending["trial_ends"] == 1_477_600
+    assert pending["paying"] is False
 
 
 @pytest.mark.asyncio

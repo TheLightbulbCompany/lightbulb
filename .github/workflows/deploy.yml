@@ -71,14 +71,5 @@ jobs:
           role-duration-seconds: 3600
       - run: npm ci
         working-directory: apps/infra
-      - run: |
-          ids="$SPARK_ADDITIONAL_INTERNAL_USER_IDS_PROD"
-          if [[ ! "$ids" =~ ^user_[A-Za-z0-9]{27},user_[A-Za-z0-9]{27}$ || "${ids%,*}" == "${ids#*,}" ]]; then
-            echo "Configure SPARK_ADDITIONAL_INTERNAL_USER_IDS_PROD with two distinct Clerk user IDs." >&2
-            exit 1
-          fi
-          npx cdk deploy 'prod/*' --require-approval never --concurrency 4 --no-notices
-        shell: bash
+      - run: npx cdk deploy 'prod/*' --require-approval never --concurrency 4 --no-notices
         working-directory: apps/infra
-        env:
-          SPARK_ADDITIONAL_INTERNAL_USER_IDS_PROD: ${{ secrets.SPARK_ADDITIONAL_INTERNAL_USER_IDS_PROD }}

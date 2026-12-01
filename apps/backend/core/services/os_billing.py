@@ -28,7 +28,9 @@ logger = logging.getLogger(__name__)
 CHECKOUT, PORTAL = "spark_checkout", "spark_portal"
 TOKEN_TTL_S = 15 * 60
 LIVE = ("active", "trialing")
-# owner, 2026-11-28: the trial also ends after this much voice (its days are `TRIAL_S` in routers/os.py).
+DAY_S = 86400
+# The trial begins at first use and ends after seven days or after the voice allowance is used.
+TRIAL_S = 7 * DAY_S
 TRIAL_VOICE_S = 120 * 60
 INVITE_VOICE_S = 20 * 60  # owner, 2026-11-28: each invite day a person has earned adds this much talking time
 # A trial starts at the first conversation; an account with any of these, or with voice used, has started it or never
@@ -39,6 +41,10 @@ STARTED = ("os_trial_started_at", "os_deleted_at", "os_subscription_status")
 def earned_days(row: dict) -> int:
     """The invite days a person has earned: referral days (rows from before them count `os_referrals`) and the bonus day."""
     return int(row.get("os_referral_days", row.get("os_referrals", 0))) + int(row.get("os_invite_bonus_days", 0))
+
+
+def new_trial_deadline(row: dict, now: int) -> int:
+    return now + TRIAL_S + DAY_S * earned_days(row)
 
 
 def voice_allowance(row: dict) -> int:

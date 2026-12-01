@@ -1,5 +1,6 @@
 """Spark account facts for the admin dashboard."""
 
+from hashlib import sha256
 from typing import TypedDict
 from uuid import UUID
 
@@ -19,9 +20,22 @@ class Account(TypedDict):
 
 
 _PROJECTION = (
-    "user_id, email, os_created_at, os_deleted_at, os_trial_ends_at, os_voice_seconds, "
+    "user_id, email, os_created_at, os_deleted_at, os_trial_started_at, os_trial_ends_at, os_voice_seconds, "
     "os_subscription_status, os_referral_days, os_referrals, os_invite_bonus_days, os_install_ids"
 )
+
+
+# SHA-256 digests of two deleted production test accounts with historical activity.
+_HISTORICAL_TEST_ID_HASHES = frozenset(
+    {
+        "4152a9cd3b663b42e44ba99f360b9a5dacdb38c50628e6cd598b767648ee06c0",
+        "4f4d2ce0188409ac79a02c7e3f094a4fdb241acd3cfeb85f48c021cdfa9d7c81",
+    }
+)
+
+
+def historical_test_id_hashes() -> frozenset[str]:
+    return _HISTORICAL_TEST_ID_HASHES if settings.ENVIRONMENT == "prod" else frozenset()
 
 
 async def account_rows() -> list[dict]:
@@ -41,14 +55,23 @@ def _is_internal(row: dict, internal_ids: frozenset[str]) -> bool:
     return row["user_id"] in internal_ids or (row.get("email") or "").lower().endswith("@thelightbulb.company")
 
 
+def _matches_historical_test_id(user_id: str, hashes: frozenset[str]) -> bool:
+    return bool(hashes) and sha256(user_id.encode()).hexdigest() in hashes
+
+
 def excluded_distinct_ids(rows: list[dict]) -> frozenset[str]:
     internal_ids = settings.spark_internal_user_ids
+    historical_hashes = historical_test_id_hashes()
     excluded = set(internal_ids)
     # Include historical and pre-account activity even if the row does not qualify as a live Spark account.
     for row in rows:
-        if not _is_internal(row, internal_ids):
+        user_id = row["user_id"]
+        historical = _matches_historical_test_id(user_id, historical_hashes)
+        if not historical and not _is_internal(row, internal_ids):
             continue
-        excluded.add(row["user_id"])
+        if not historical:
+            excluded.add(user_id)
+        # PostHog already matches historical Clerk IDs by digest. Include known installs even if not aliased yet.
         install_ids = row.get("os_install_ids")
         if not isinstance(install_ids, set):
             continue
@@ -63,12 +86,18 @@ def excluded_distinct_ids(rows: list[dict]) -> frozenset[str]:
 
 def accounts_from_rows(rows: list[dict], now: int, include_team: bool = False) -> list[Account]:
     internal_ids = settings.spark_internal_user_ids
+    historical_hashes = historical_test_id_hashes()
     result: list[Account] = []
     for row in rows:
-        if "os_created_at" not in row or "os_deleted_at" in row:
+        # Deletion removes os_created_at. Recreating the account restores it but keeps the free-trial tombstone.
+        if "os_created_at" not in row:
             continue
-        if not include_team and _is_internal(row, internal_ids):
+        if not include_team and (
+            _is_internal(row, internal_ids) or _matches_historical_test_id(row["user_id"], historical_hashes)
+        ):
             continue
+        if os_billing.pending(row):
+            row = row | {"os_trial_ends_at": os_billing.new_trial_deadline(row, now)}
         trial_ends = row.get("os_trial_ends_at")
         # A row with no trial deadline has no free access. Billing still grants live and team access.
         status_row = row if trial_ends is not None else row | {"os_trial_ends_at": now}

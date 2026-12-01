@@ -1,7 +1,6 @@
 import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import * as kms from "aws-cdk-lib/aws-kms";
-import { vi } from "vitest";
 import { ContainerStack } from "../lib/stacks/container-stack";
 import { NetworkStack } from "../lib/stacks/network-stack";
 import { ServiceStack } from "../lib/stacks/service-stack";
@@ -109,22 +108,6 @@ describe("ServiceStack — the Spark backend", () => {
     )?.Value;
     expect(key(SERVICE_TEMPLATE_DEV) === "").toBe(true);
     expect(Boolean(key(SERVICE_TEMPLATE_PROD))).toBe(true);
-  });
-
-  test("additional internal account IDs are included only in production", () => {
-    const internalIds = (template: Template): string => backendContainer(template).Environment.find(
-      (entry: { Name: string }) => entry.Name === "SPARK_INTERNAL_USER_IDS",
-    ).Value;
-    vi.stubEnv("SPARK_ADDITIONAL_INTERNAL_USER_IDS_PROD", "user_synthetic_a,user_synthetic_b");
-    try {
-      const actual = internalIds(buildServiceStack("prod")).split(",");
-      const existingCount = internalIds(SERVICE_TEMPLATE_PROD).split(",").length;
-      expect(actual.length).toBe(existingCount + 2);
-      expect(actual.includes("user_synthetic_a") && actual.includes("user_synthetic_b")).toBe(true);
-      expect(internalIds(buildServiceStack("dev")) === "").toBe(true);
-    } finally {
-      vi.unstubAllEnvs();
-    }
   });
 
   test("the backend env carries the Spark settings", () => {

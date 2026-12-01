@@ -26,6 +26,7 @@ from core.dynamodb import get_table, is_cancelled, run_in_thread, transact, utc_
 from core.observability import product_analytics, spark_events, spark_store, spark_traces
 from core.observability.metrics import put_metric
 from core.services import os_billing, posthog_admin
+from core.services.os_billing import DAY_S, TRIAL_S
 from core.services.rate_bucket import RateBucket
 from core.voice import os_voice
 from core.voice.os_voice import now as _now
@@ -35,9 +36,6 @@ from routers._public_ingress import _extract_caller_ip
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-DAY_S = 86400
-# owner, 2026-11-28: from the first conversation (`_start_trial`); the voice allowance is `os_billing.TRIAL_VOICE_S`.
-TRIAL_S = 7 * DAY_S
 REFERRAL_WINDOW_S = 14 * DAY_S
 MAX_FREE_DAYS = 30  # owner, 2026-11-22: the trial and every invite day a person is given, together
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
@@ -156,12 +154,8 @@ async def _account(auth: AuthContext, now: int) -> dict:
         except Exception:  # noqa: BLE001  a credit never fails the account read
             logger.warning("os referral credit not written for %s", auth.user_id, exc_info=True)
     if os_billing.pending(row):  # not started: a full trial plus the invite days earned so far, as the start will give
-        row["os_trial_ends_at"] = now + TRIAL_S + _earned_s(row)
+        row["os_trial_ends_at"] = os_billing.new_trial_deadline(row, now)
     return row
-
-
-def _earned_s(row: dict) -> int:
-    return DAY_S * os_billing.earned_days(row)
 
 
 async def _start_trial(user_id: str, row: dict, now: int) -> dict:
@@ -173,7 +167,7 @@ async def _start_trial(user_id: str, row: dict, now: int) -> dict:
         if not os_billing.pending(row):
             return row
         stored = (await run_in_thread(_table().get_item, Key={"user_id": user_id}, ConsistentRead=True))["Item"]
-        end = now + TRIAL_S + _earned_s(stored)
+        end = os_billing.new_trial_deadline(stored, now)
         try:
             await run_in_thread(
                 _table().update_item,

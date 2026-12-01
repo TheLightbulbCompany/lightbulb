@@ -26,13 +26,16 @@ def _rows(error: str | None = None, *, stubbed: bool = False, **data) -> dict:
     return {"columns": [], "results": [], "as_of": None, **data, "stubbed": stubbed, "error": error}
 
 
-async def hogql(sql: str) -> list[list] | None:
+async def hogql(sql: str, *, values: dict[str, str | int] | None = None) -> list[list] | None:
     """Run a read-only live query without creating or modifying any saved endpoints."""
     if not settings.POSTHOG_PROJECT_API_KEY or not settings.POSTHOG_PROJECT_ID:
         return None
     url = f"{settings.POSTHOG_HOST}/api/projects/{settings.POSTHOG_PROJECT_ID}/query/"
     headers = {"Authorization": f"Bearer {settings.POSTHOG_PROJECT_API_KEY}"}
-    body = {"query": {"kind": "HogQLQuery", "query": sql}, "refresh": "force_blocking"}
+    query = {"kind": "HogQLQuery", "query": sql}
+    if values is not None:
+        query["values"] = values
+    body = {"query": query, "refresh": "force_blocking"}
     async with httpx.AsyncClient(timeout=15, headers=headers) as client:
         response = await client.post(url, json=body)
         response.raise_for_status()

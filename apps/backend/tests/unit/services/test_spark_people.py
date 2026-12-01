@@ -7,6 +7,7 @@ from hashlib import sha256
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from botocore.exceptions import ClientError
 
@@ -221,35 +222,32 @@ async def test_trace_reads_and_cached_sample_exclude_pre_consent_and_uncertain_u
 
 
 async def test_person_events_use_the_environment_and_bind_the_cursor(monkeypatch):
-    endpoint = AsyncMock(
-        return_value={
-            "error": None,
-            "stubbed": False,
-            "results": [
-                [
-                    123,
-                    "e1",
-                    "task_failed",
-                    "dlg_0123456789",
-                    "mac",
-                    "2.0",
-                    "brain_timeout",
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ],
-                [124, "e2", "task_completed", None, None, None, None, None, None, None, None, "lt30", None],
-                [125, "e3", "voice_session_ended", None, None, None, None, None, "20", "0.01", "estimate", None, None],
+    hogql = AsyncMock(
+        return_value=[
+            [
+                123,
+                "e1",
+                "task_failed",
+                "dlg_0123456789",
+                "mac",
+                "2.0",
+                "brain_timeout",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             ],
-        }
+            [124, "e2", "task_completed", None, None, None, None, None, None, None, None, "lt30", None],
+            [125, "e3", "voice_session_ended", None, None, None, None, None, "20", "0.01", "estimate", None, None],
+        ],
     )
-    monkeypatch.setattr(spark_people.posthog_admin, "endpoint", endpoint)
+    monkeypatch.setattr(spark_people.posthog_admin, "hogql", hogql)
     monkeypatch.setattr(spark_people.settings, "ENVIRONMENT", "prod")
 
-    assert await spark_people._events("user_Test", "456:e2", ["sample-id"]) == (
+    install = "00000000-0000-0000-0000-000000000001"
+    assert await spark_people._events("user_Test", "456:e2", [install]) == (
         [
             (123, "e1", "task_failed", "mac · 2.0 · brain_timeout", "dlg_0123456789"),
             (124, "e2", "task_completed", "10–29 s", None),
@@ -257,12 +255,12 @@ async def test_person_events_use_the_environment_and_bind_the_cursor(monkeypatch
         ],
         None,
     )
-    stem, sql = endpoint.call_args.args
-    assert stem == "spark_prod_timeline"
+    (sql,) = hogql.call_args.args
     assert "properties.environment = 'prod'" in sql
     assert "properties.product = 'spark'" in sql
     assert "user_Test" not in sql
-    assert endpoint.call_args.kwargs["variable"] == ("spark_timeline_cursor", "|0|z|", "user_Test|456|e2|sample-id")
+    assert install not in sql
+    assert hogql.call_args.kwargs["values"] == {"user_id": "user_Test", "at": 456, "tie": "e2", "install_ids": install}
     assert "person_distinct_ids" not in sql
     assert "distinct_id = toString(properties.install_id)" in sql
 
@@ -488,8 +486,8 @@ async def test_person_recovers_exclusive_alias_activity_and_rejects_dynamo_confl
         AsyncMock(return_value=spark_people.spark_money.StripeFacts([], [], [])),
     )
 
-    async def endpoint(stem, sql, *, variable, **kwargs):
-        if stem.endswith("_timeline_installs"):
+    async def hogql(sql, *, values):
+        if "with other_people" in sql:
             # Execute the ownership predicate with synthetic rows. Translate the
             # HogQL property access and bound string to SQLite equivalents.
             with sqlite3.connect(":memory:") as db:
@@ -511,23 +509,23 @@ async def test_person_recovers_exclusive_alias_activity_and_rejects_dynamo_confl
                         ("$create_alias", "user_Refused", json.dumps({"alias": refused})),
                     ],
                 )
-                user, known = variable[2].split("|")
+                user, known = values["user_id"], values["install_ids"]
                 query = sql.replace(
-                    f"arrayJoin(splitByChar(',', splitByChar('|', {{variables.{variable[0]}}})[2])) as install_id",
+                    "arrayJoin(splitByChar(',', {install_ids})) as install_id",
                     "value as install_id from json_each(:known)",
-                ).replace(f"splitByChar('|', {{variables.{variable[0]}}})[1]", ":user")
+                ).replace("{user_id}", ":user")
                 query = re.sub(r"properties\.([a-z_]+)", r"json_extract(properties, '$.\1')", query)
                 results = db.execute(query, {"user": user, "known": json.dumps(known.split(","))}).fetchall()
         else:
-            assert variable[2].split("|")[-1] == alias
+            assert values["install_ids"] == alias
             assert "event in ('app_first_launch', 'app_opened')" in sql
             results = [
                 [at, f"e{at}", kind, *([None] * 10)]
                 for at, kind in [(3_000_000, "app_opened"), (2_000_000, "app_first_launch")]
             ]
-        return {"error": None, "stubbed": False, "results": results}
+        return [list(row) for row in results]
 
-    monkeypatch.setattr(spark_people.posthog_admin, "endpoint", endpoint)
+    monkeypatch.setattr(spark_people.posthog_admin, "hogql", hogql)
     result = await spark_people.person(uid, None)
     assert [event["kind"] for event in result["timeline"]] == ["app_opened", "app_first_launch", "account"]
     assert result["events_error"] is None
@@ -595,12 +593,33 @@ async def test_search_detail_and_trace_share_historical_and_email_team_policy(mo
 
 
 async def test_malformed_timeline_row_keeps_the_cursor_retryable(monkeypatch):
-    result = {
-        "error": None,
-        "stubbed": False,
-        "results": [
-            [10**100, "e1", "task_failed", None, None, None, None, None, None, None, None, None, None],
-        ],
-    }
-    monkeypatch.setattr(spark_people.posthog_admin, "endpoint", AsyncMock(return_value=result))
+    result = [
+        [10**100, "e1", "task_failed", None, None, None, None, None, None, None, None, None, None],
+    ]
+    monkeypatch.setattr(spark_people.posthog_admin, "hogql", AsyncMock(return_value=result))
     assert await spark_people._events("user_Test", "456:e2", []) == ([], "invalid_response")
+
+
+@pytest.mark.parametrize("which", ["installs", "events"])
+async def test_people_timeline_reports_redacted_source_failures(monkeypatch, which):
+    request = httpx.Request("POST", "https://us.posthog.com/api/projects/12345/query/")
+    error = httpx.HTTPStatusError(
+        "private upstream message", request=request, response=httpx.Response(429, request=request)
+    )
+    monkeypatch.setattr(
+        spark_people.posthog_admin, "hogql", AsyncMock(side_effect=[error, httpx.ReadTimeout("private timeout")])
+    )
+    read = spark_people._timeline_installs if which == "installs" else spark_people._events
+    args = ("user_Test", []) if which == "installs" else ("user_Test", None, [])
+    assert await read(*args) == ([], "http_429")
+    assert await read(*args) == ([], "timeout")
+
+
+async def test_people_timeline_rejects_invalid_identifiers_before_query(monkeypatch):
+    hogql = AsyncMock()
+    monkeypatch.setattr(spark_people.posthog_admin, "hogql", hogql)
+    with pytest.raises(ValueError, match="invalid timeline lookup"):
+        await spark_people._timeline_installs("user_Test", ["malformed"])
+    with pytest.raises(ValueError, match="invalid timeline lookup"):
+        await spark_people._events("user_Test", "456:malformed'any", [])
+    hogql.assert_not_awaited()

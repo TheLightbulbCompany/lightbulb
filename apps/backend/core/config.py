@@ -117,6 +117,11 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     """Platform key for GPT-Live voice sessions. From Secrets Manager. Not a real ``sk-`` key ⇒ calls 503 voice_unavailable."""
 
+    # Spark admin Costs API. Configure exact voice line items once the live project is verified.
+    OPENAI_ADMIN_KEY: str = ""
+    OPENAI_LIVE_PROJECT_ID: str = ""
+    OPENAI_LIVE_VOICE_LINE_ITEMS: list[str] = []
+
     # Billing / Stripe
     STRIPE_SECRET_KEY: str = ""
     STRIPE_WEBHOOK_SECRET: str = ""

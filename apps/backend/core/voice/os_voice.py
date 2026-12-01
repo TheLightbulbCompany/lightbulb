@@ -619,14 +619,14 @@ async def _transcribe(s: dict, role: str, delta: str, start_ms) -> None:
     turn[1] = time.monotonic()
 
 
-def _record_usage(s: dict, event: dict) -> int | None:
-    """Keep the most recent cumulative total and a complete split for that total, when available."""
+def _record_usage(s: dict, event: dict) -> tuple[int, tuple[int, int] | None] | None:
+    """Keep cumulative usage in the sideband and return the total and valid split from this event."""
     usage = event.get("usage")
     if not isinstance(usage, dict) or type(seconds := usage.get("seconds")) is not int or seconds < 0:
         return None
     previous = int(s["usageSeconds"])
     if seconds < previous:  # sideband replays can include earlier usage snapshots
-        return seconds
+        return seconds, None
     if seconds > previous:
         s.pop("activeSeconds", None)
         s.pop("standbySeconds", None)
@@ -634,7 +634,8 @@ def _record_usage(s: dict, event: dict) -> int | None:
     active, standby = usage.get("active_seconds"), usage.get("paused_seconds")
     if type(active) is int and type(standby) is int and min(active, standby) >= 0 and active + standby == seconds:
         s.update(activeSeconds=active, standbySeconds=standby)
-    return seconds
+        return seconds, (active, standby)
+    return seconds, None
 
 
 async def _event(s: dict, raw) -> bool:
@@ -661,10 +662,9 @@ async def _event(s: dict, raw) -> bool:
             await _transcribe(s, _ROLES[kind], event["delta"], event.get("start_ms"))
     elif kind == "session.closed":
         await _flush(s)
-        final_seconds = _record_usage(s, event)
-        final_split = None
-        if final_seconds == s["usageSeconds"] and "activeSeconds" in s:
-            final_split = (int(s["activeSeconds"]), int(s["standbySeconds"]))
+        final_usage = _record_usage(s, event)
+        # Active and paused time can change without changing the total (including unused prepaid seconds).
+        final_split = final_usage[1] if final_usage is not None else None
         reason = s.get("closeReason") or _REASONS.get(event.get("reason"), "upstream")
         await end_session(s["sessionId"], reason, int(s["usageSeconds"]), final_split=final_split)
         return True

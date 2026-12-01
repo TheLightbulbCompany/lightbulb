@@ -799,6 +799,20 @@ async def test_session_ended_without_split_is_estimate(ddb, clock, openai, socke
     assert (props["seconds"], props["cost_usd"], props["priced"]) == (181, 0.150833, "estimate")
 
 
+async def test_final_total_requires_its_own_split_for_usage_pricing(ddb, clock, openai, sockets, users, captured):
+    sid = await opened_session()
+    await until(lambda: sockets)
+    interim = usage(180)
+    interim["usage"].update(active_seconds=60, paused_seconds=120)
+    sockets[0].push(interim)
+    await until(lambda: rec(ddb, sid).get("activeSeconds") == 60)
+    sockets[0].push(closed(180))
+    await until(lambda: idle())
+    ((_, _, props),) = [c for c in captured if c[1] == "voice_session_ended"]
+    assert (props["seconds"], props["cost_usd"], props["priced"]) == (180, 0.15, "estimate")
+    assert users.get_item(Key={"user_id": "user_a"})["Item"]["os_voice_seconds"] == 180
+
+
 async def test_account_ending_mid_session_closes_it(ddb, clock, openai, sockets, users):
     sid = await opened_session()
     await until(lambda: sockets)

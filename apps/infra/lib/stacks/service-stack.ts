@@ -323,11 +323,21 @@ export class ServiceStack extends cdk.Stack {
 
     const openaiLiveProjectId = process.env.OPENAI_LIVE_PROJECT_ID?.trim();
     const openaiLiveVoiceLineItems = process.env.OPENAI_LIVE_VOICE_LINE_ITEMS?.trim();
+    const openaiLiveBillingStartDate = process.env.OPENAI_LIVE_BILLING_START_DATE?.trim();
     // ECS fails to start if an injected secret is missing. Enable only after the owner provisions it.
     if (
       env === "prod" && process.env.OPENAI_ADMIN_KEY_READY === "1"
-      && openaiLiveProjectId && openaiLiveVoiceLineItems
+      && openaiLiveProjectId && openaiLiveVoiceLineItems && openaiLiveBillingStartDate
     ) {
+      const billingStart = new Date(`${openaiLiveBillingStartDate}T00:00:00Z`);
+      if (
+        !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(openaiLiveBillingStartDate)
+        || Number.isNaN(billingStart.getTime())
+        || billingStart.toISOString().slice(0, 10) !== openaiLiveBillingStartDate
+      ) {
+        throw new Error("OPENAI_LIVE_BILLING_START_DATE must be a UTC calendar date in YYYY-MM-DD format");
+      }
+
       const lineItems: unknown = JSON.parse(openaiLiveVoiceLineItems);
       if (
         !Array.isArray(lineItems) || lineItems.length === 0
@@ -338,6 +348,7 @@ export class ServiceStack extends cdk.Stack {
 
       backendContainerEnvironment.OPENAI_LIVE_PROJECT_ID = openaiLiveProjectId;
       backendContainerEnvironment.OPENAI_LIVE_VOICE_LINE_ITEMS = openaiLiveVoiceLineItems;
+      backendContainerEnvironment.OPENAI_LIVE_BILLING_START_DATE = openaiLiveBillingStartDate;
       const [name, adminKey] = secret("OPENAI_ADMIN_KEY", "ImportOpenaiAdminKey", "lightbulb/prod/openai_admin_key");
       backendContainerSecrets[name] = adminKey;
     }

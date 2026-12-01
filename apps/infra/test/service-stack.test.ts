@@ -107,11 +107,13 @@ describe("ServiceStack — the Spark backend", () => {
     vi.stubEnv("OPENAI_LIVE_PROJECT_ID", "proj_test_live");
     vi.stubEnv("OPENAI_LIVE_VOICE_LINE_ITEMS", '["voice, active","voice standby"]');
     vi.stubEnv("OPENAI_ADMIN_KEY_READY", "1");
+    vi.stubEnv("OPENAI_LIVE_BILLING_START_DATE", "2026-12-02");
     try {
       const provisioned = buildServiceStack("prod");
       const prod = backendContainer(provisioned);
       expect(prod.Environment).toEqual(expect.arrayContaining([
         { Name: "OPENAI_LIVE_PROJECT_ID", Value: "proj_test_live" },
+        { Name: "OPENAI_LIVE_BILLING_START_DATE", Value: "2026-12-02" },
         { Name: "OPENAI_LIVE_VOICE_LINE_ITEMS", Value: '["voice, active","voice standby"]' },
       ]));
       expect(prod.Secrets).toEqual(expect.arrayContaining([
@@ -143,11 +145,18 @@ describe("ServiceStack — the Spark backend", () => {
       }]);
 
       const dev = buildServiceStack("dev");
+      vi.stubEnv("OPENAI_LIVE_BILLING_START_DATE", "2026-02-30");
+      expect(() => buildServiceStack("prod")).toThrow(/OPENAI_LIVE_BILLING_START_DATE/);
+      vi.stubEnv("OPENAI_LIVE_BILLING_START_DATE", "");
+      const noCutoverDate = buildServiceStack("prod");
+      vi.stubEnv("OPENAI_LIVE_BILLING_START_DATE", "2026-12-02");
       vi.stubEnv("OPENAI_ADMIN_KEY_READY", "");
       const unprovisioned = buildServiceStack("prod");
-      for (const template of [dev, unprovisioned]) {
+      for (const template of [dev, noCutoverDate, unprovisioned]) {
         expect(backendContainer(template).Environment.map(({ Name }: { Name: string }) => Name))
           .not.toContain("OPENAI_LIVE_PROJECT_ID");
+        expect(backendContainer(template).Environment.map(({ Name }: { Name: string }) => Name))
+          .not.toContain("OPENAI_LIVE_BILLING_START_DATE");
         expect(JSON.stringify(template.toJSON())).not.toContain("openai_admin_key");
         expect(backendContainer(template).Secrets.map(({ Name }: { Name: string }) => Name))
           .toContain("OPENAI_API_KEY");

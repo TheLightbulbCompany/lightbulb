@@ -18,7 +18,7 @@ from botocore.exceptions import ClientError
 
 from core.config import settings
 from core.dynamodb import get_table, run_in_thread
-from core.observability import spark_events
+from core.observability import spark_events, spark_store
 from core.observability.metrics import put_metric
 from core.repositories import user_repo
 from core.services.service_token import _signing_key
@@ -333,10 +333,12 @@ def _invoice_identity(invoice: dict) -> tuple[str | None, str | None]:
         return None, None
     if user_id := _spark_user(metadata):
         return user_id, None
+    if subscription:
+        return None, subscription
     for line in (invoice.get("lines") or {}).get("data") or []:
         if user_id := _spark_user(line.get("metadata") or {}):
             return user_id, None
-    return None, subscription
+    return None, None
 
 
 async def _invoice_user(invoice: dict) -> str | None:
@@ -357,6 +359,8 @@ def stripe_handler(event: dict):
         return record_payment
     if event_type == "charge.refunded" and (obj.get("invoice") or obj.get("payment_intent")):
         return record_payment
+    if event_type == "refund.updated" and obj.get("status") == "succeeded" and obj.get("charge"):
+        return record_payment
     return None
 
 
@@ -366,7 +370,9 @@ async def _charge_invoice(charge: dict) -> dict | None:
     if isinstance(invoice, dict):
         return invoice
     if not invoice:
-        intent = charge["payment_intent"]
+        intent = charge.get("payment_intent")
+        if not intent:
+            return None
         payments = await run_in_thread(
             stripe.InvoicePayment.list,
             payment={"type": "payment_intent", "payment_intent": intent["id"] if isinstance(intent, dict) else intent},
@@ -381,26 +387,36 @@ async def _charge_invoice(charge: dict) -> dict | None:
     return await run_in_thread(stripe.Invoice.retrieve, invoice, api_key=settings.STRIPE_SECRET_KEY)
 
 
-async def _record_refunds(event: dict, charge: dict) -> None:
+async def _record_refunds(event: dict) -> None:
     from core.services.webhook_dedup import WebhookDedupResult, record_event_or_skip
 
+    obj = event["data"]["object"]
+    refund_update = event["type"] == "refund.updated"
+    charge = obj["charge"] if refund_update else obj
+    if isinstance(charge, str):
+        charge = await run_in_thread(stripe.Charge.retrieve, charge, api_key=settings.STRIPE_SECRET_KEY)
     invoice = await _charge_invoice(charge)
     user_id = await _invoice_user(invoice) if invoice else None
     if not user_id:
         return
 
-    # Every partial refund produces a charge snapshot. List the individual refunds and dedup their IDs
-    # so overlapping snapshots and out-of-order deliveries cannot double-count a prior partial refund.
-    refunds = await run_in_thread(
-        lambda: list(
-            stripe.Refund.list(charge=charge["id"], limit=100, api_key=settings.STRIPE_SECRET_KEY).auto_paging_iter()
+    # A pending refund can settle in a later refund.updated event. Both paths dedup by refund ID.
+    if refund_update:
+        refunds = [obj]
+    else:
+        # A charge snapshot covers every partial refund to date. Fetch each refund's own amount.
+        refunds = await run_in_thread(
+            lambda: list(
+                stripe.Refund.list(
+                    charge=charge["id"], limit=100, api_key=settings.STRIPE_SECRET_KEY
+                ).auto_paging_iter()
+            )
         )
-    )
     for refund in refunds:
         if refund["status"] != "succeeded" or refund["currency"] != "usd" or refund["created"] > event["created"]:
             continue
         result = await record_event_or_skip(refund["id"], source="stripe")
-        if result is WebhookDedupResult.RECORDED:
+        if result is WebhookDedupResult.RECORDED and await spark_store.allowed(user_id):
             spark_events.server_event(
                 user_id,
                 "refund_issued",
@@ -411,12 +427,12 @@ async def _record_refunds(event: dict, charge: dict) -> None:
 
 
 async def record_payment(event: dict) -> None:
-    if event["type"] == "charge.refunded":
-        await _record_refunds(event, event["data"]["object"])
+    if event["type"] in ("charge.refunded", "refund.updated"):
+        await _record_refunds(event)
         return
     invoice = event["data"]["object"]
     user_id = await _invoice_user(invoice)
-    if not user_id or invoice.get("currency") != "usd":
+    if not user_id or invoice.get("currency") != "usd" or not await spark_store.allowed(user_id):
         return
     if event["type"] == "invoice.payment_failed":
         amount = invoice.get("amount_remaining", invoice.get("amount_due"))

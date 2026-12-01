@@ -1,6 +1,6 @@
 """Spark payment analytics through the Stripe event dispatcher."""
 
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import boto3
 import pytest
@@ -17,6 +17,7 @@ def payment_event(kind: str, obj: dict) -> dict:
 
 @pytest.fixture
 def capture(monkeypatch):
+    monkeypatch.setattr("core.observability.spark_store.allowed", AsyncMock(return_value=True))
     capture = Mock()
     monkeypatch.setattr("core.observability.spark_events.server_event", capture)
     return capture
@@ -65,14 +66,19 @@ async def test_paid_invoice_resolves_metadata_from_its_subscription(monkeypatch,
     monkeypatch.setattr("stripe.Subscription.retrieve", retrieve)
     event = payment_event(
         "invoice.paid",
-        {"id": "in_legacy", "currency": "usd", "amount_paid": 2000, "subscription": "sub_spark"},
+        {
+            "id": "in_legacy",
+            "currency": "usd",
+            "amount_paid": 2000,
+            "subscription": "sub_spark",
+            "lines": {"data": [{"metadata": {"product": "spark", "user_id": "user_from_line"}}]},
+        },
     )
 
     handler = os_billing.stripe_handler(event)
     assert handler is os_billing.record_payment
     await handler(event)
 
-    assert retrieve.call_args.args == ("sub_spark",)
     capture.assert_called_once_with(
         "user_from_sub",
         "payment_succeeded",

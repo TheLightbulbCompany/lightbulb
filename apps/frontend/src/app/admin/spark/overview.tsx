@@ -100,13 +100,6 @@ export function Overview({ data }: { data: OverviewData }) {
 
       <OverviewPeople people={data.people} days={data.days} />
 
-      {data.attention.length ? (
-        <Card title="Needs attention">
-          <ul className="list-disc space-y-1 pl-5 text-sm">
-            {data.attention.map((notice, index) => <li key={index}>{notice}</li>)}
-          </ul>
-        </Card>
-      ) : null}
     </>
   );
 }

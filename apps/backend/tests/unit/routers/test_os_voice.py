@@ -584,7 +584,7 @@ async def test_concurrent_opens_leave_exactly_one(ddb, clock, no_sideband, opena
     ],
 )  # fmt: skip
 async def test_openai_failures_map_and_free_the_slot(
-    ddb, clock, no_sideband, openai, users, answer, status, detail, retry
+    ddb, clock, no_sideband, openai, users, captured, answer, status, detail, retry
 ):
     openai.answer = answer
     r = await create()
@@ -596,6 +596,10 @@ async def test_openai_failures_map_and_free_the_slot(
     from core.services import os_billing
 
     assert os_billing.pending(item)  # even though the failed session banked 0 seconds
+    ((_, _, props),) = [c for c in captured if c[1] == "voice_session_ended"]
+    assert props["seconds"] == props["cost_usd"] == 0
+    assert props.get("capacity_rejected") is (True if status == 429 else None)
+    assert props["session_started_at"] == clock[0]
 
 
 async def test_a_failed_record_write_after_openai_answered_is_502(
@@ -778,6 +782,8 @@ async def test_session_ended_carries_cost(ddb, clock, openai, sockets, users, ca
     assert (row["usageSeconds"], row["activeSeconds"], row["standbySeconds"]) == (180, 60, 120)
     ((_, _, props),) = [c for c in captured if c[1] == "voice_session_ended"]
     assert (props["seconds"], props["cost_usd"], props["priced"]) == (180, 0.09, "usage")
+    assert props["session_started_at"] == row["startedAt"]
+    assert "capacity_rejected" not in props
     assert users.get_item(Key={"user_id": "user_a"})["Item"]["os_voice_seconds"] == 180
 
 

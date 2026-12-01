@@ -1,18 +1,22 @@
 """Spark admin metrics: derive() over canned HogQL rows, compute() with posthog_admin.endpoint mocked."""
 
 import asyncio
+import io
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from threading import current_thread
 
 import pytest
 
 os.environ.setdefault("CLERK_ISSUER", "https://test.clerk.accounts.dev")
 
-from core.services.ops import spark_metrics as sm  # noqa: E402
+from core.observability import spark_store  # noqa: E402
+from core.services.ops import spark_checks, spark_metrics as sm  # noqa: E402
 
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)  # Tuesday; current week = 2026-11-23 (partial)
 REAL_ACCOUNT_ROWS = sm.spark_accounts.account_rows
@@ -34,6 +38,9 @@ def _no_cache(monkeypatch):
     sm._posthog_cache.clear()
     monkeypatch.setattr(sm, "_account_cache", None)
     monkeypatch.setattr(sm.spark_accounts, "account_rows", AsyncMock(return_value=[]))
+    s3 = Mock()
+    s3.get_paginator.return_value.paginate.return_value = []
+    monkeypatch.setattr(spark_store, "_client", lambda: s3)
     yield
     sm._cache.clear()
     sm._posthog_cache.clear()
@@ -1168,3 +1175,108 @@ async def test_refresh_omits_retired_dashboard_queries_and_payload():
         data, state, _ = await sm.compute()
     assert state == "ok"
     assert not {"setup", "trials", "success", "funnel", "channels", "time_to_first_task", "heard_from"} & data.keys()
+
+
+@pytest.mark.parametrize("metrics_configured", [False, True])
+@pytest.mark.parametrize("age, elapsed_seconds, stale", [(36, 0, False), (36, 1, True), (36.1, 0, True)])
+@pytest.mark.parametrize("missing_voice_coverage", [False, True])
+@pytest.mark.asyncio
+async def test_compute_shows_latest_nightly_report_with_response_freshness(
+    monkeypatch, age, elapsed_seconds, stale, metrics_configured, missing_voice_coverage
+):
+    clock = datetime(2026, 12, 3, 14, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(sm, "datetime", Clock)
+    ran_at = clock - timedelta(hours=age)
+    day = (ran_at.date() - timedelta(days=1)).isoformat()
+    key = f"data/checks/{day}.json"
+    report = {
+        "day": day,
+        "ran_at": ran_at.isoformat(),
+        "checks": [
+            {
+                "name": "Voice cost yesterday",
+                "ours": 3.7,
+                "theirs": 4.1,
+                "diff": -0.4,
+                "ok": False,
+                "detail": "source data must stay private",
+                "raw_rows": ["private"],
+            }
+        ],
+    }
+    if missing_voice_coverage:
+        report["checks"][0] = spark_checks.voice_cost((3.7, 0, False), 4.1, False)
+    report["checks"].extend(
+        {"name": name, "ours": 0, "theirs": 0, "ok": True}
+        for name in ("Paying people", "Revenue yesterday", "Outside accounts")
+    )
+    uid = "user_test_voice_reset"
+    monkeypatch.setattr(spark_checks, "_RESET_SECONDS", {sha256(uid.encode()).hexdigest(): 30})
+    report["checks"].append(spark_checks.voice_seconds([{"user_id": uid, "voice_s": 300}], {uid: (10, 10)}))
+    report["checks"].append(
+        {
+            "name": "Dev leak",
+            "ours": 4,
+            "theirs": 0,
+            "ok": False,
+            "detail": "Shared PostHog project contains 3 Spark events tagged outside prod and 1 with no environment.",
+        }
+    )
+    s3 = Mock()
+    s3.get_paginator.return_value.paginate.return_value = [
+        {"Contents": [{"Key": "data/checks/2026-01-01.json"}]},
+        {"Contents": [{"Key": key}, {"Key": "data/checks/debug.txt"}]},
+    ]
+    s3.get_object.return_value = {"Body": io.BytesIO(json.dumps(report).encode())}
+    monkeypatch.setattr(spark_store.settings, "ENVIRONMENT", "prod")
+    monkeypatch.setattr(spark_store, "_client", lambda: s3)
+    stub = {"columns": [], "results": [], "stubbed": True, "error": None}
+    advance_at = clock + timedelta(seconds=elapsed_seconds)
+
+    async def endpoint(*args, **kwargs):
+        nonlocal clock
+        clock = advance_at
+        return _ok([]) if metrics_configured else stub
+
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", endpoint)
+    data, state, _ = await sm.compute()
+    assert state == ("ok" if metrics_configured else "partial")
+    assert data["checks"]["stale"] is stale
+    assert data["checks"]["ran_at"] == report["ran_at"]
+    voice = data["checks"]["checks"][0]
+    if missing_voice_coverage:
+        assert (
+            voice["explanation"]
+            == "DynamoDB and PostHog do not establish complete voice-session coverage for the UTC day."
+        )
+    else:
+        assert voice == {"name": "Voice cost yesterday", "ours": 3.7, "theirs": 4.1, "ok": False}
+    assert data["checks"]["checks"][-2]["explanation"] == "PostHog voice history does not cover a recorded trial reset."
+    assert data["checks"]["checks"][-1]["explanation"] == (
+        "Shared PostHog project contains 3 Spark events tagged outside prod and 1 with no environment."
+    )
+    s3.get_object.assert_called_once_with(Bucket="lightbulb-prod-spark-store", Key=key)
+
+
+@pytest.mark.asyncio
+async def test_compute_reads_s3_on_an_executor_separate_from_dynamodb(monkeypatch):
+    default_thread = await asyncio.to_thread(current_thread)
+    reader_threads = []
+
+    def paginator(*args):
+        reader_threads.append(current_thread())
+        return Mock(paginate=Mock(return_value=[]))
+
+    s3 = Mock(get_paginator=paginator)
+    monkeypatch.setattr(spark_store.settings, "ENVIRONMENT", "prod")
+    monkeypatch.setattr(spark_store, "_client", lambda: s3)
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", AsyncMock(return_value=_ok([])))
+    data, _, _ = await sm.compute()
+    assert data["checks"]["stale"] is True
+    assert len(reader_threads) == 1 and reader_threads[0] is not default_thread

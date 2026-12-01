@@ -84,6 +84,19 @@ describe("ServiceStack — the Spark backend", () => {
     ]);
   });
 
+  test("only the production backend reads nightly results", () => {
+    const policy = (template: Template) => Object.values(template.findResources("AWS::IAM::ManagedPolicy"))
+      .find(({ Properties }) => Properties.ManagedPolicyName.endsWith("backend-spark-store"));
+    const reads = (template: Template) => policy(template)?.Properties.PolicyDocument.Statement
+      .filter(({ Action }: { Action: string }) => Action === "s3:GetObject")
+      .flatMap(({ Resource }: { Resource: string | string[] }) => Resource);
+    expect(reads(SERVICE_TEMPLATE_DEV)).toEqual(["arn:aws:s3:::lightbulb-dev-spark-store/data/traces/*"]);
+    expect(reads(SERVICE_TEMPLATE_PROD)).toEqual([
+      "arn:aws:s3:::lightbulb-prod-spark-store/data/traces/*",
+      "arn:aws:s3:::lightbulb-prod-spark-store/data/checks/*",
+    ]);
+  });
+
   test("the backend gets exactly the Spark secrets", () => {
     const names = backendContainer(SERVICE_TEMPLATE_DEV).Secrets.map((s: any) => s.Name).sort();
     expect(names).toEqual(

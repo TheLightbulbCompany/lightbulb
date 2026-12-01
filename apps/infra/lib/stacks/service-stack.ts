@@ -69,6 +69,7 @@ const SPARK_TABLES = ["users", "containers", "spark-transcripts", "webhook-event
 export class ServiceStack extends cdk.Stack {
   public readonly service: ecs.FargateService;
   public readonly taskRole: iam.Role;
+  public readonly sparkCheckEnvironment: Record<string, string>;
 
   constructor(scope: Construct, id: string, props: ServiceStackProps) {
     super(scope, id, props);
@@ -162,6 +163,11 @@ export class ServiceStack extends cdk.Stack {
           actions: ["s3:GetObject"],
           resources: [`${sparkBucket}/data/traces/*`],
         }),
+        ...(env === "prod" ? [new iam.PolicyStatement({
+          sid: "SparkStoreS3ReadChecks",
+          actions: ["s3:GetObject"],
+          resources: [`${sparkBucket}/data/checks/*`],
+        })] : []),
         new iam.PolicyStatement({
           sid: "SparkStoreS3List",
           actions: ["s3:ListBucket"],
@@ -346,6 +352,21 @@ export class ServiceStack extends cdk.Stack {
       const [name, adminKey] = secret("OPENAI_ADMIN_KEY", "ImportOpenaiAdminKey", "lightbulb/prod/openai_admin_key");
       backendContainerSecrets[name] = adminKey;
     }
+
+    this.sparkCheckEnvironment = Object.fromEntries(
+      [
+        "PLATFORM_ADMIN_USER_IDS",
+        "SPARK_INTERNAL_USER_IDS",
+        "STRIPE_SPARK_PRICE_ID",
+        "POSTHOG_HOST",
+        "POSTHOG_PROJECT_ID",
+        "OPENAI_LIVE_PROJECT_ID",
+        "OPENAI_LIVE_VOICE_LINE_ITEMS",
+      ].flatMap(name => {
+        const value = backendContainerEnvironment[name];
+        return value === undefined ? [] : [[name, value]];
+      }),
+    );
 
     const taskDef = new ecs.FargateTaskDefinition(this, "TaskDef", {
       family: `lightbulb-${env}-backend`,

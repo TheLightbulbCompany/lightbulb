@@ -1,5 +1,7 @@
-from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+import io
+import json
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock, patch
 
 import jwt
 import pytest
@@ -38,7 +40,7 @@ def _as_non_admin(app: FastAPI) -> None:
     )
 
 
-@pytest.mark.parametrize("path", ["spark"])
+@pytest.mark.parametrize("path", ["spark", "spark/check-status"])
 def test_ops_reads_reject_missing_credentials(client, path):
     assert client.get(f"/api/v1/ops/{path}").status_code == 401
 
@@ -53,9 +55,10 @@ def test_ops_reads_reject_invalid_credentials(client):
     assert response.status_code == 401
 
 
-def test_ops_reads_reject_clerk_non_admin(app, client):
+@pytest.mark.parametrize("path", ["spark", "spark/check-status"])
+def test_ops_reads_reject_clerk_non_admin(app, client, path):
     _as_non_admin(app)
-    response = client.get("/api/v1/ops/spark", headers=_auth("clerk-token"))
+    response = client.get(f"/api/v1/ops/{path}", headers=_auth("clerk-token"))
     assert response.status_code == 403
     assert response.json()["detail"] == "Platform admin access required"
 
@@ -277,3 +280,49 @@ def test_direct_trace_requires_live_eligible_account(app, client, monkeypatch, t
     assert response.status_code == 404
     table.get_item.assert_called_once_with(Key={"user_id": "user_Test"}, ConsistentRead=True)
     traces.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "state, warning", [("ok", False), ("mismatch", True), ("unavailable", True), ("missing", True), ("stale", True)]
+)
+def test_spark_check_status_uses_only_reconciliation_store(client, spark_sources, monkeypatch, state, warning):
+    from core.observability import spark_store
+
+    ran_at = datetime.now(UTC) - (timedelta(hours=37) if state == "stale" else timedelta(minutes=1))
+    day = (ran_at.date() - timedelta(days=1)).isoformat()
+    checks = [
+        *(
+            {"name": name, "ours": 0, "theirs": 0, "ok": True}
+            for name in (
+                "Paying people",
+                "Revenue yesterday",
+                "Voice seconds",
+                "Outside accounts",
+                "Dev leak",
+            )
+        ),
+        {
+            "name": "Voice cost yesterday",
+            "ours": 0.004 if state == "mismatch" else 0,
+            "theirs": 0,
+            "ok": state != "mismatch",
+        },
+    ]
+    report = {"day": day, "ran_at": ran_at.isoformat(), "checks": checks}
+    s3 = Mock()
+    s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": f"data/checks/{day}.json"}]}]
+    if state == "missing":
+        s3.get_paginator.return_value.paginate.return_value = []
+    if state == "unavailable":
+        s3.get_object.side_effect = TimeoutError
+    else:
+        s3.get_object.return_value = {"Body": io.BytesIO(json.dumps(report).encode())}
+    monkeypatch.setattr(spark_store.settings, "ENVIRONMENT", "prod")
+    monkeypatch.setattr(spark_store, "_client", lambda: s3)
+
+    response = client.get("/api/v1/ops/spark/check-status", headers=_auth("clerk-token"))
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.json() == {"needs_attention": warning}
+    for source in spark_sources:
+        source.assert_not_awaited()

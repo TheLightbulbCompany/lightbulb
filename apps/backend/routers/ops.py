@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from core.auth import AuthContext, require_platform_admin
 from core.services.ops import envelope as env
-from core.services.ops import spark_people
+from core.services.ops import spark_check_report, spark_people
 
 router = APIRouter()
 
@@ -37,6 +37,22 @@ UserId = Annotated[str, Path(pattern=spark_people.USER_ID, max_length=80)]
 
 def _private(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
+
+
+@router.get("/spark/check-status")
+async def get_spark_check_status(response: Response, _auth: Admin) -> dict[str, bool]:
+    _private(response)
+    report = await spark_check_report.latest(datetime.now(UTC))
+    if report is None:
+        return {"needs_attention": False}
+    checked_at = report["ran_at"]
+    return {
+        "needs_attention": (
+            checked_at is None
+            or spark_check_report.is_stale(checked_at, datetime.now(UTC))
+            or any(row["ok"] is not True for row in report["checks"])
+        )
+    }
 
 
 class PeopleSearch(BaseModel):

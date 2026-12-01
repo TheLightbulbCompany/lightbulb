@@ -203,7 +203,7 @@ async def open_session(
     try:
         live_id, answer = await _create_live({"session": config, "transport": transport})
     except _Upstream as e:
-        await end_session(sid, "upstream", 0)
+        await end_session(sid, "upstream", 0, capacity_rejected=e.detail == "capacity")
         if e.detail == "capacity":
             return JSONResponse(
                 status_code=429,
@@ -271,7 +271,9 @@ async def close_and_wait(sid: str, reason: str) -> None:
     await end_session(sid, reason, 0)  # a no-op when the sideband ended it
 
 
-async def end_session(sid: str, reason: str, seconds: int, *, final_split: tuple[int, int] | None = None) -> bool:
+async def end_session(
+    sid: str, reason: str, seconds: int, *, final_split: tuple[int, int] | None = None, capacity_rejected: bool = False
+) -> bool:
     """Mark the session ended, free its slot and add its seconds to the person's total, once: the row's
     condition makes a replayed close (or a second task's) a no-op. False when it had already ended."""
     row = await get(sid)
@@ -334,6 +336,13 @@ async def end_session(sid: str, reason: str, seconds: int, *, final_split: tuple
         "cost_usd": round(cost, 6),
         "priced": "usage" if final_split is not None else "estimate",
     }
+    with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
+        raw_start = row["startedAt"]
+        started_at = int(raw_start)
+        if type(raw_start) is not bool and 0 < started_at <= at and raw_start == started_at:
+            props["session_started_at"] = started_at
+    if capacity_rejected:
+        props["capacity_rejected"] = True
     for prop, value in (
         ("brain", client.get("brain")),
         ("platform", client.get("platform")),
@@ -346,7 +355,9 @@ async def end_session(sid: str, reason: str, seconds: int, *, final_split: tuple
     if isinstance(version, str) and spark_events.VERSION.fullmatch(version):
         props["app_version"] = version
     # "signed_out" is only `forget`'s close, i.e. the account is being deleted: the event must not outlive the person
-    spark_events.server_event(row["userId"], "voice_session_ended", sid, props, personless=reason == "signed_out")
+    spark_events.server_event(
+        row["userId"], "voice_session_ended", sid, props, personless=reason == "signed_out", occurred_at=at
+    )
     return True
 
 

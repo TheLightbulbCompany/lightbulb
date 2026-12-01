@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - "apps/backend/**"
       - "apps/infra/**"
       - ".github/workflows/infra-ci.yml"
       - ".github/workflows/deploy.yml"
@@ -26,6 +27,10 @@ jobs:
         working-directory: apps/infra
     steps:
       - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.7.17"
+          cache-dependency-glob: apps/backend/uv.lock
       - uses: actions/setup-node@v7
         with:
           node-version: "20"

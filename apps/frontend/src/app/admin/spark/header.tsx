@@ -12,6 +12,7 @@ export function Header({
   team,
   generatedAt,
   activityThrough,
+  checksWarning,
   peopleQuery,
 }: {
   tab: SparkTab;
@@ -19,6 +20,7 @@ export function Header({
   team: boolean;
   generatedAt?: string;
   activityThrough?: string;
+  checksWarning?: boolean;
   peopleQuery?: Record<string, string | undefined>;
 }) {
   const href = (nextTab: SparkTab, nextDays: SparkDays) =>
@@ -29,7 +31,15 @@ export function Header({
     <header className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
-          <h1 className="text-2xl font-semibold text-foreground">Spark</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-foreground">Spark</h1>
+            {checksWarning ? (
+              <Link href={`${href("money", days)}#data-checks`} prefetch={false} className="flex size-6 items-center justify-center"
+                aria-label="Nightly data checks need attention" title="Nightly data checks need attention">
+                <span aria-hidden="true" className="size-2.5 rounded-full bg-destructive" />
+              </Link>
+            ) : null}
+          </div>
           <p className="text-sm text-muted-foreground">
             Activity times in UTC. Weeks start Monday.
             {cutoff && !Number.isNaN(cutoff.valueOf()) ? (

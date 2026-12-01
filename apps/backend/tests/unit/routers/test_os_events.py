@@ -66,7 +66,7 @@ class FakePostHog:
         self.aliases: list[tuple[str, str]] = []
         self.fail = False
 
-    def capture(self, distinct_id, event, properties, uuid=None):
+    def capture(self, distinct_id, event, properties, uuid=None, timestamp=None):
         if self.fail:
             raise RuntimeError("posthog down")
         self.captures.append({"distinct_id": distinct_id, "event": event, "properties": properties, "uuid": uuid})

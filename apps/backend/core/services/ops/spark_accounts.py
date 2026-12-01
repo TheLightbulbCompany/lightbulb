@@ -38,9 +38,10 @@ def historical_test_id_hashes() -> frozenset[str]:
     return _HISTORICAL_TEST_ID_HASHES if settings.ENVIRONMENT == "prod" else frozenset()
 
 
-async def account_rows(*, consistent: bool = False) -> list[dict]:
+async def account_rows(*, consistent: bool = False, table=None) -> list[dict]:
     # ponytail: a scan is fine under ~10k rows. Add a GSI if the table grows.
-    table = get_table("users")
+    if table is None:
+        table = get_table("users")
     rows: list[dict] = []
     scan_params = {"ProjectionExpression": _PROJECTION}
     if consistent:

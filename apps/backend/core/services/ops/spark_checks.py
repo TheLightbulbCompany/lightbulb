@@ -72,13 +72,14 @@ def voice_cost(posthog, openai):
     ours, incomplete = posthog if posthog is not None else (None, 0)
     if incomplete:
         detail = f"{detail}. " if detail else ""
-        detail += f"{incomplete} voice closes lack usage-based pricing."
+        label = "voice close" if incomplete == 1 else "voice closes"
+        detail += f"{incomplete:,} {label} lacked pricing from reported GPT-Live usage."
         ours = None
     return _result(
         _COST,
         ours,
         openai,
-        detail or "Usage-priced PostHog voice closes vs OpenAI live voice charges, USD.",
+        detail or "PostHog voice sessions priced from reported GPT-Live usage vs billed OpenAI voice charges, USD.",
         tolerance=round(abs(openai) * 0.05, 8) if openai is not None else 0,
     )
 
@@ -175,6 +176,7 @@ async def _revenue_events(start, end):
 
 
 async def _voice_cost_events(start, end):
+    # The Phase 2 producer uses this marker only when OpenAI reports the final active and standby seconds.
     amount = "toFloatOrNull(toString(properties.cost_usd))"
     usage = f"coalesce(toString(properties.priced), '') = 'usage' and {amount} is not null"
     cost, incomplete = _single_row(

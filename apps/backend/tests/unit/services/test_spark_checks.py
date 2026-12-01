@@ -39,8 +39,19 @@ def test_voice_cost_tolerance_and_coverage():
     assert not spark_checks.voice_cost((94, 0), 100)["ok"]
     assert spark_checks.voice_cost((0, 0), 0)["ok"]
     assert not spark_checks.voice_cost((0.01, 0), 0)["ok"]
-    result = spark_checks.voice_cost((95, 1), 100)
-    assert result["ok"] is None and "usage-based" in result["detail"]
+    matched = spark_checks.voice_cost((95, 0), 100)
+    assert "priced from reported GPT-Live usage" in matched["detail"]
+    assert "billed OpenAI" in matched["detail"]
+
+
+@pytest.mark.parametrize("billed", [100, None])
+def test_voice_cost_does_not_compare_partial_session_coverage(billed):
+    result = spark_checks.voice_cost((95, 1), billed)
+    assert result["ok"] is None
+    assert result["ours"] is None and result["diff"] is None
+    assert result["theirs"] == billed
+    assert "1 voice close lacked pricing from reported GPT-Live usage" in result["detail"]
+    assert ("OpenAI Costs API bucket unavailable" in result["detail"]) == (billed is None)
 
 
 def test_voice_seconds_only_adjusts_resets_for_current_cohort(monkeypatch):

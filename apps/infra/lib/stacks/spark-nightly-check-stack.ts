@@ -89,6 +89,7 @@ export class SparkNightlyCheckStack extends cdk.Stack {
         ...secretNames,
       },
     });
+    const tables = ["users", "containers"].map(name => tableName("prod", name));
     for (const statement of [
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
@@ -96,8 +97,8 @@ export class SparkNightlyCheckStack extends cdk.Stack {
       }),
       new iam.PolicyStatement({
         actions: ["dynamodb:Scan"],
-        resources: ["users", "containers"].map(name =>
-          this.formatArn({ service: "dynamodb", resource: "table", resourceName: tableName("prod", name) }),
+        resources: tables.map(name =>
+          this.formatArn({ service: "dynamodb", resource: "table", resourceName: name }),
         ),
       }),
       new iam.PolicyStatement({
@@ -111,6 +112,16 @@ export class SparkNightlyCheckStack extends cdk.Stack {
           StringEquals: { "kms:ViaService": `secretsmanager.${this.region}.${this.urlSuffix}` },
           StringLike: { "kms:EncryptionContext:SecretARN": secretArns },
         },
+      }),
+      new iam.PolicyStatement({
+        actions: ["kms:Decrypt"],
+        resources: [props.kmsKeyArn],
+        // DynamoDB decrypts customer-managed table keys on behalf of the reader.
+        conditions: { StringEquals: {
+          "kms:ViaService": `dynamodb.${this.region}.${this.urlSuffix}`,
+          "kms:EncryptionContext:aws:dynamodb:tableName": tables,
+          "kms:EncryptionContext:aws:dynamodb:subscriberId": this.account,
+        } },
       }),
       new iam.PolicyStatement({
         actions: ["kms:GenerateDataKey"],

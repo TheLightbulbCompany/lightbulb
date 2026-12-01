@@ -68,6 +68,16 @@ test("the nightly Lambda runs daily and accesses only its result prefix and read
       ],
     }),
   ]);
+  expect(statements).toContainEqual({
+    Action: "kms:Decrypt",
+    Effect: "Allow",
+    Resource: "arn:aws:kms:us-east-1:123456789012:key/test",
+    Condition: { StringEquals: {
+      "kms:ViaService": { "Fn::Join": ["", ["dynamodb.us-east-1.", { Ref: "AWS::URLSuffix" }]] },
+      "kms:EncryptionContext:aws:dynamodb:tableName": ["lightbulb-prod-users", "lightbulb-prod-containers"],
+      "kms:EncryptionContext:aws:dynamodb:subscriberId": "123456789012",
+    } },
+  });
   expect(statements).toContainEqual(expect.objectContaining({
     Action: "kms:GenerateDataKey",
     Condition: { StringEquals: {

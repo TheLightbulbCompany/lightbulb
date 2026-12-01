@@ -58,8 +58,8 @@ export function Quality({ data, days }: { data: SparkQuality | null; days: numbe
       {data ? (
         <>
           <p className="text-sm text-muted-foreground">
-            Task success divides non-automation completions by those completions plus reported failures among signed-in
-            accounts. Brain uses each person&apos;s latest recorded selection within 180 days.
+            Task success uses reported completions and failures from signed-in accounts, excluding tasks identified as
+            automation. Brain is Unknown when the task outcome has no provider.
           </p>
           <div className="grid gap-6 lg:grid-cols-3">
             <QualityTable title="Task success by app version" head={["Version", "Completed / total"]}
@@ -76,11 +76,11 @@ export function Quality({ data, days }: { data: SparkQuality | null; days: numbe
               rows={data.problem_kinds.map(({ key, count }) => [label(key), count])} />
           </div>
           <p className="text-sm text-muted-foreground">
-            Crash figures count reports received in this period and group them by the reporting app version.
-            Versions in use count people who opened each version.
+            Crash figures cover the last 30 days by reporting app version. Versions in use count people who opened or
+            updated to each version in the selected period.
           </p>
           <div className="grid gap-6 lg:grid-cols-2">
-            <QualityTable title="Reported crashes by app version" head={["Version", "Platform", "People", "Crash reports"]}
+            <QualityTable title="Reported crashes by app version (last 30 days)" head={["Version", "Platform", "People", "Crash reports"]}
               rows={data.crashes.map(({ version, platform, people, reports }) => [version === "unknown" ? label(version) : version, label(platform), people, reports])} />
             <QualityTable title="Versions in use" head={["Version", "Platform", "People"]}
               rows={data.versions.filter(({ people }) => people > 0).map(({ version, platform, people }) => [version === "unknown" ? label(version) : version, label(platform), people])} />

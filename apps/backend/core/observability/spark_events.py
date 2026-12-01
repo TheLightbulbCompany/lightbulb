@@ -113,10 +113,13 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     "task_completed": {
         "task_id": _match(TASK_ID),
         "source": _TASK_SOURCE,
+        "provider": _PROVIDER,
         "seconds_bucket": _enum("lt10", "lt30", "lt120", "lt600", "gte600"),
     },
     "task_failed": {
         "task_id": _match(TASK_ID),
+        "source": _TASK_SOURCE,
+        "provider": _PROVIDER,
         "reason": _enum("auth", "quota", "rate", "unreachable", "signed_out", "brain_timeout", "other"),
     },
     "problem_raised": {"kind": _PROBLEM_KIND},

@@ -2,15 +2,15 @@ import Link from "next/link";
 
 import { Card } from "@/components/admin/Card";
 
-import type { Account, PersonHistory, TopTools, Trace } from "../_lib/api";
+import type { Account, PersonHistory, SparkDays, TopTools, Traces } from "../_lib/api";
 import { TraceViewer } from "./trace";
 
 const linkStyle = "text-foreground underline underline-offset-2";
 const inputStyle = "rounded-md border border-border bg-background px-3 py-2";
 const buttonStyle = "cursor-pointer rounded-md border border-border px-3 py-2 hover:bg-accent";
 
-function peopleHref(user: string, day?: string, task?: string, before?: string) {
-  const query = new URLSearchParams({ tab: "people", user });
+function peopleHref(user: string, team: boolean, days: SparkDays, day?: string, task?: string, before?: string) {
+  const query = new URLSearchParams({ tab: "people", user, team: team ? "1" : "0", days: String(days) });
   if (day) query.set("day", day);
   if (task) query.set("task", task);
   if (before) query.set("before", before);
@@ -26,15 +26,18 @@ function dateAt(epoch: number) {
 }
 
 export function People({
-  email, matches, user, history, day, traces, selected,
+  email, matches, user, history, day, traces, selected, before, team, days,
 }: {
   email?: string;
   matches: Account[] | null;
   user?: string;
   history: PersonHistory | null;
   day?: string;
-  traces: Trace[] | null;
+  traces: Traces | null;
   selected?: string;
+  before?: string;
+  team: boolean;
+  days: SparkDays;
 }) {
   const account = history?.account;
   return (
@@ -42,6 +45,8 @@ export function People({
       <Card title="Find a Spark account">
         <form action="/spark" method="get" className="flex flex-wrap items-end gap-2 text-sm">
           <input type="hidden" name="tab" value="people" />
+          <input type="hidden" name="team" value={team ? "1" : "0"} />
+          <input type="hidden" name="days" value={days} />
           <label className="grid gap-1">
             Email
             <input type="search" name="email" defaultValue={email} required maxLength={254} className={inputStyle} />
@@ -53,7 +58,7 @@ export function People({
         {matches?.length ? (
           <ul className="mt-3 space-y-1 text-sm">
             {matches.map((match) => (
-              <li key={match.user_id}><Link href={peopleHref(match.user_id)} prefetch={false} className={linkStyle}>
+              <li key={match.user_id}><Link href={peopleHref(match.user_id, team, days)} prefetch={false} className={linkStyle}>
                 {match.email || match.user_id}
               </Link></li>
             ))}
@@ -73,7 +78,9 @@ export function People({
             </dl>
           </Card>
           <Card title="Timeline">
-            {!history.events_available ? <p className="text-sm text-muted-foreground">PostHog events are unavailable.</p> : null}
+            <p className="text-sm text-muted-foreground">Anonymous installs appear when linked to a single account.</p>
+            {history.events_error ? <p className="text-sm text-muted-foreground">PostHog events are unavailable ({history.events_error}).</p> : null}
+            {history.stripe ? <p className="text-sm text-muted-foreground">Payments and refunds since {history.stripe.since} UTC.</p> : null}
             {history.stripe === null ? <p className="text-sm text-muted-foreground">Stripe history is unavailable.</p> : null}
             {history.timeline.length === 0 ? <p className="text-sm text-muted-foreground">No activity in this page.</p> : null}
             <ol className="divide-y divide-border text-sm">
@@ -82,26 +89,37 @@ export function People({
                   <time className="tabular-nums text-muted-foreground" dateTime={event.at}>{utc(event.at)}</time>
                   <div><span className="font-medium">{event.label}</span>{event.detail ? <p className="text-muted-foreground">{event.detail}</p> : null}</div>
                   {event.task_id ? (
-                    <Link prefetch={false} className={linkStyle} href={peopleHref(account.user_id, event.at.slice(0, 10), event.task_id) + "#trace-viewer"}>View trace</Link>
+                    <Link prefetch={false} className={linkStyle} href={peopleHref(account.user_id, team, days, event.at.slice(0, 10), event.task_id, before) + "#trace-viewer"}>View trace</Link>
                   ) : null}
                 </li>
               ))}
             </ol>
+            {history.events_error || history.stripe === null ? (
+              <form action="/spark" method="get" className="mt-3">
+                {Object.entries({ tab: "people", user: account.user_id, team: team ? "1" : "0", days, day, task: selected, before })
+                  .map(([name, value]) => value ? <input key={name} type="hidden" name={name} value={value} /> : null)}
+                <button className={buttonStyle}>Retry this page</button>
+              </form>
+            ) : null}
             {history.next_before ? (
-              <Link prefetch={false} className={`mt-3 inline-block text-sm ${linkStyle}`} href={peopleHref(account.user_id, day, selected, history.next_before)}>Older activity</Link>
+              <Link prefetch={false} className={`mt-3 inline-block text-sm ${linkStyle}`} href={peopleHref(account.user_id, team, days, day, selected, history.next_before)}>Older activity</Link>
             ) : null}
           </Card>
           <div id="trace-viewer" className="space-y-3">
             <form action="/spark" method="get" className="flex flex-wrap items-center gap-2 text-sm">
               <input type="hidden" name="tab" value="people" />
+              <input type="hidden" name="team" value={team ? "1" : "0"} />
+              <input type="hidden" name="days" value={days} />
+              {before ? <input type="hidden" name="before" value={before} /> : null}
               <input type="hidden" name="user" value={account.user_id} />
               <label className="flex items-center gap-2">
-                Trace day (UTC)
+                Trace upload day (UTC)
                 <input type="date" name="day" defaultValue={day} required className={inputStyle} />
               </label>
               <button className={buttonStyle}>Load traces</button>
             </form>
-            <TraceViewer traces={traces} selected={selected} />
+            <TraceViewer traces={traces} selected={selected}
+              taskHref={(uploadDay, task) => peopleHref(account.user_id, team, days, uploadDay, task, before) + "#trace-viewer"} />
           </div>
         </>
       ) : null}
@@ -112,7 +130,7 @@ export function People({
 export function ToolUsage({ data }: { data: TopTools | null }) {
   return (
     <Card title="What people use Spark for">
-      <p className="mb-2 text-sm text-muted-foreground">Tool calls in traces from the last seven UTC days.</p>
+      <p className="mb-2 text-sm text-muted-foreground">Tool calls in traces uploaded over the last seven UTC days.</p>
       {data === null ? <p className="text-sm">Tool usage is unavailable.</p> : (
         <>
           {data.partial ? <p className="mb-2 text-sm text-muted-foreground">Counts reflect a partial set of trace files.</p> : null}

@@ -1,37 +1,55 @@
+import Link from "next/link";
+
 import { Card } from "@/components/admin/Card";
 
-import type { Trace, TraceSpan } from "../_lib/api";
+import type { Traces, TraceSpan } from "../_lib/api";
 
 const ms = (value: number) => `${value.toLocaleString("en-US", { maximumFractionDigits: 2 })} ms`;
 
-export function TraceViewer({ traces, selected }: { traces: Trace[] | null; selected?: string }) {
+export function TraceViewer({ traces, selected, taskHref }: {
+  traces: Traces | null;
+  selected?: string;
+  taskHref: (uploadDay: string, task: string) => string;
+}) {
+  const found = traces?.tasks.some((trace) => !("error" in trace) && trace.task_id === selected);
   return (
     <Card title="Task traces">
-      {traces === null || (selected && !traces.some((trace) => trace.task_id === selected)) ? (
-        <p className="text-sm text-muted-foreground">Trace unavailable.</p>
+      {traces === null ? <p className="text-sm text-muted-foreground">Trace store unavailable.</p> : null}
+      {traces?.partial ? <p className="text-sm text-muted-foreground">Trace results are partial. The read limit or an unreadable file may affect coverage.</p> : null}
+      {traces && selected && !found ? (
+        <p className="text-sm text-muted-foreground">This task was not found in the nearby upload days checked.</p>
       ) : null}
-      {traces?.length === 0 && !selected ? (
-        <p className="text-sm text-muted-foreground">No task traces for this UTC day.</p>
+      {traces?.tasks.length === 0 && !selected ? (
+        <p className="text-sm text-muted-foreground">No task traces read for this UTC upload day.</p>
       ) : null}
       <div className="divide-y divide-border">
-        {traces?.map((trace) => "error" in trace ? (
-          <p className="py-2 text-sm text-muted-foreground" key={trace.task_id}>Trace unavailable. {trace.task_id}</p>
+        {traces?.tasks.map((trace) => "error" in trace ? (
+          <p className="py-2 text-sm text-muted-foreground" key={trace.task_id}>Unreadable trace file {trace.task_id}</p>
         ) : (
-          <details className="py-2 text-sm" key={trace.task_id} open={trace.task_id === selected}>
-            <summary className="cursor-pointer break-words">
-              <time dateTime={trace.started}>{trace.started.slice(11, 19)} UTC</time>
-              {" · "}{trace.task_id}{" · "}{ms(trace.duration_ms)}
-            </summary>
-            <div className="mt-3 space-y-3">
-              {([["Request", trace.request], ["Answer", trace.answer]] as const).map(([label, value]) => value ? (
-                <div key={label}>
-                  <h3 className="font-semibold">{label}</h3>
-                  <p className="whitespace-pre-wrap break-words">{value}</p>
-                </div>
-              ) : null)}
-              <Waterfall spans={trace.spans} duration={trace.duration_ms} />
+          <div className="py-2 text-sm" key={trace.task_id}>
+            <div className="break-words">
+              <time dateTime={trace.started}>{trace.started.slice(0, 19).replace("T", " ")} UTC</time>
+              {" · "}{trace.task_id}{" · "}{ms(trace.duration_ms)}{" · "}
+              <span className={trace.status === "failed" ? "text-destructive" : undefined}>{trace.status}</span>
+              {" · Uploaded "}{trace.upload_day}
             </div>
-          </details>
+            {"spans" in trace ? (
+              <div className="mt-3 space-y-3">
+                {([["Request", trace.request], ["Answer", trace.answer]] as const).map(([label, value]) => value ? (
+                  <div key={label}>
+                    <h3 className="font-semibold">{label}</h3>
+                    <p className="whitespace-pre-wrap break-words">{value}</p>
+                  </div>
+                ) : null)}
+                {trace.detail_partial ? <p className="text-muted-foreground">Trace detail was shortened.</p> : null}
+                <Waterfall spans={trace.spans} duration={trace.duration_ms} />
+              </div>
+            ) : (
+              <Link className="underline underline-offset-2" prefetch={false} href={taskHref(trace.upload_day, trace.task_id)}>
+                View task details
+              </Link>
+            )}
+          </div>
         ))}
       </div>
     </Card>

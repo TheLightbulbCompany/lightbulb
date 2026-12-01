@@ -338,3 +338,41 @@ async def test_live_endpoint_binds_identity_only_when_running(monkeypatch):
         },
     }
     assert client.calls[-1][2] == {"variables": {"spark_timeline_cursor": "user_Test|123|e1"}}
+
+
+@pytest.mark.parametrize("body", [[["bad"]], {"results": "bad"}, {"results": [{"bad": "row"}]}])
+async def test_endpoint_rejects_wrong_json_shape(monkeypatch, body):
+    out, _ = await _endpoint(monkeypatch, {("POST", f"{NAME}/run/"): _make_response(200, body)})
+    assert out["error"] == "invalid_response"
+
+
+@pytest.mark.parametrize("status", [400, 403])
+async def test_publish_failure_survives_run_not_found(monkeypatch, status):
+    run = [_make_response(404)] * (2 if status == 400 else 1)
+    script = {
+        ("POST", f"{NAME}/run/"): run,
+        ("GET", ""): _make_response(200, {"results": []}),
+        ("POST", ""): _make_response(status, text_body="Missing scope" if status == 403 else ""),
+    }
+    out, _ = await _endpoint(monkeypatch, script)
+    assert out["error"] == ("publish_http_400" if status == 400 else "publish_insufficient_scope")
+
+
+async def test_missing_variable_scope_has_a_distinct_error(monkeypatch):
+    _apply_posthog_settings(monkeypatch)
+    from core.services import posthog_admin
+
+    client = _Scripted(
+        {
+            ("POST", f"{NAME}/run/"): _make_response(404),
+            ("GET", ""): _make_response(200, {"results": []}),
+            ("POST", "insight_variables/"): _make_response(403, text_body="scope required"),
+            ("GET", "insight_variables/"): _make_response(403, text_body="scope required"),
+        }
+    )
+    with patch("core.services.posthog_admin.httpx.AsyncClient", client):
+        out = await posthog_admin.endpoint(
+            "spark_prod_installs", SQL, variable=("timeline_test", "|0|z|", "user_Test|0|z|")
+        )
+    assert out["error"] == "variable_insufficient_scope"
+    assert not any(method == "POST" and path == "" for method, path, _ in client.calls)

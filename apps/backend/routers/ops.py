@@ -39,10 +39,13 @@ def _private(response: Response) -> None:
 
 @router.get("/spark/people")
 async def search_spark_people(
-    email: Annotated[str, Query(min_length=1, max_length=254)], response: Response, _auth: Admin
+    email: Annotated[str, Query(min_length=1, max_length=254)],
+    response: Response,
+    _auth: Admin,
+    team: Literal["0", "1"] = "0",
 ):
     _private(response)
-    return await spark_people.search(email)
+    return await spark_people.search(email, team == "1")
 
 
 @router.get("/spark/people/{user_id}")
@@ -51,9 +54,10 @@ async def get_spark_person(
     response: Response,
     _auth: Admin,
     before: Annotated[str | None, Query(pattern=spark_people.CURSOR)] = None,
+    team: Literal["0", "1"] = "0",
 ):
     _private(response)
-    person = await spark_people.person(user_id, before)
+    person = await spark_people.person(user_id, before, team == "1")
     if person is None:
         raise HTTPException(404, "Spark account not found")
     return person
@@ -65,6 +69,8 @@ async def get_spark_traces(
     day: Annotated[str, Path(pattern=spark_people.DAY)],
     response: Response,
     _auth: Admin,
+    task: Annotated[str | None, Query(pattern=spark_people.TASK_ID)] = None,
+    team: Literal["0", "1"] = "0",
 ):
     _private(response)
     try:
@@ -72,7 +78,9 @@ async def get_spark_traces(
     except ValueError:
         raise HTTPException(422, "Invalid UTC day") from None
     try:
-        return await asyncio.wait_for(spark_people.traces(user_id, day), timeout=22)
+        if not await spark_people.trace_visible(user_id, team == "1"):
+            raise HTTPException(404, "Trace account unavailable")
+        return await asyncio.wait_for(spark_people.traces(user_id, day, task), timeout=22)
     except (BotoCoreError, ClientError, TimeoutError):
         raise HTTPException(503, "Trace store unavailable") from None
 

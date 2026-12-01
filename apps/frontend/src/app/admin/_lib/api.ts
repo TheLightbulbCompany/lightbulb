@@ -246,10 +246,10 @@ export type Account = {
 
 export type PersonHistory = {
   account: Account;
-  stripe: { status: string; payments: { at: number; amount_usd: number }[] } | null;
+  stripe: { status: string; since: string; payments: { at: number; amount_usd: number }[] } | null;
   timeline: { at: string; kind: string; label: string; detail: string; task_id?: string | null }[];
   next_before: string | null;
-  events_available: boolean;
+  events_error: string | null;
 };
 
 export type TopTools = { tools: { name: string; count: number }[]; partial: boolean };
@@ -263,28 +263,38 @@ export type TraceSpan = {
   error: string | null;
 };
 
-type TaskTrace = {
+type TraceSummary = {
   task_id: string;
   started: string;
   duration_ms: number;
+  status: string;
+  upload_day: string;
+};
+
+type TaskTrace = TraceSummary & {
   request: string | null;
   answer: string | null;
   spans: TraceSpan[];
+  detail_partial: boolean;
 };
 
-export type Trace = TaskTrace | { task_id: string; error: "unreadable" };
+export type Trace = TraceSummary | TaskTrace | { task_id: string; upload_day: string; error: "unreadable" };
+export type Traces = { tasks: Trace[]; partial: boolean };
 
-export function searchSparkPeople(token: string, email: string) {
-  return adminFetch<Account[]>(token, `/ops/spark/people?${new URLSearchParams({ email })}`);
+export function searchSparkPeople(token: string, email: string, team: boolean) {
+  return adminFetch<Account[]>(token, `/ops/spark/people?${new URLSearchParams({ email, team: team ? "1" : "0" })}`);
 }
 
-export function getSparkPerson(token: string, userId: string, before?: string) {
-  const query = before ? `?${new URLSearchParams({ before })}` : "";
-  return adminFetch<PersonHistory>(token, `/ops/spark/people/${encodeURIComponent(userId)}${query}`);
+export function getSparkPerson(token: string, userId: string, before: string | undefined, team: boolean) {
+  const query = new URLSearchParams({ team: team ? "1" : "0" });
+  if (before) query.set("before", before);
+  return adminFetch<PersonHistory>(token, `/ops/spark/people/${encodeURIComponent(userId)}?${query}`);
 }
 
-export function getSparkTraces(token: string, userId: string, day: string) {
-  return adminFetch<Trace[]>(token, `/ops/spark/traces/${encodeURIComponent(userId)}/${encodeURIComponent(day)}`);
+export function getSparkTraces(token: string, userId: string, day: string, task: string | undefined, team: boolean) {
+  const query = new URLSearchParams({ team: team ? "1" : "0" });
+  if (task) query.set("task", task);
+  return adminFetch<Traces>(token, `/ops/spark/traces/${encodeURIComponent(userId)}/${encodeURIComponent(day)}?${query}`);
 }
 
 export function getSparkTools(token: string, team: boolean) {

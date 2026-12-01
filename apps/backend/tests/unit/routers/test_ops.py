@@ -200,3 +200,23 @@ def test_spark_people_reject_invalid_parameters(app, client, monkeypatch, path):
     _as_admin(app)
     monkeypatch.setattr("core.auth.settings.PLATFORM_ADMIN_USER_IDS", "user_admin")
     assert client.get(f"/api/v1/ops/spark/{path}", headers=_auth("clerk-token")).status_code == 422
+
+
+def test_person_trace_lookup_passes_exact_task_and_team_selection(app, client, monkeypatch):
+    from core.services.ops import spark_people
+
+    _as_admin(app)
+    monkeypatch.setattr("core.auth.settings.PLATFORM_ADMIN_USER_IDS", "user_admin")
+    visible = AsyncMock(side_effect=[False, True])
+    traces = AsyncMock(return_value={"tasks": [], "partial": True})
+    monkeypatch.setattr(spark_people, "trace_visible", visible)
+    monkeypatch.setattr(spark_people, "traces", traces)
+    url = "/api/v1/ops/spark/traces/user_Test/2026-11-30?task=dlg_sample"
+    headers = _auth("clerk-token")
+    assert client.get(url, headers=headers).status_code == 404
+    traces.assert_not_awaited()
+    response = client.get(f"{url}&team=1", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.json() == {"tasks": [], "partial": True}
+    traces.assert_awaited_once_with("user_Test", "2026-11-30", "dlg_sample")

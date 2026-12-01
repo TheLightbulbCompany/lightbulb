@@ -48,14 +48,14 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
     const selected = typeof query?.task === "string" ? query.task : undefined;
     const before = typeof query?.before === "string" ? query.before : undefined;
     const [matches, history, traces] = await Promise.all([
-      token && email ? searchSparkPeople(token, email) : null,
-      token && user ? getSparkPerson(token, user, before) : null,
-      token && user ? getSparkTraces(token, user, day) : null,
+      token && email ? searchSparkPeople(token, email, team) : null,
+      token && user ? getSparkPerson(token, user, before, team) : null,
+      token && user ? getSparkTraces(token, user, day, selected, team) : null,
     ]);
     return (
       <div className="space-y-6">
-        <Header tab={tab} days={days} team={team} />
-        <People email={email} matches={matches} user={user} history={history} day={day} traces={traces} selected={selected} />
+        <Header tab={tab} days={days} team={team} peopleQuery={{ email, user, day, task: selected, before }} />
+        <People email={email} matches={matches} user={user} history={history} day={day} traces={traces} selected={selected} before={before} team={team} days={days} />
       </div>
     );
   }

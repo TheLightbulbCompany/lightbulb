@@ -251,14 +251,16 @@ describe("Spark People page", () => {
     getSpark.mockClear();
     getSparkPerson.mockResolvedValue({
       account: { user_id: "user_Test", email: "sample@example.test", created: 0, status: "trialing", trial_ends: null, voice_s: 0 },
-      stripe: null, timeline: [], next_before: null, events_available: true,
+      stripe: null, timeline: [], next_before: null, events_error: null,
     });
-    getSparkTraces.mockResolvedValue([]);
-    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "people", user: "user_Test", day: "2026-11-30" }) }));
+    getSparkTraces.mockResolvedValue({ tasks: [], partial: false });
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "people", user: "user_Test", day: "2026-11-30", team: "1" }) }));
     expect(getSpark).not.toHaveBeenCalled();
-    expect(getSparkPerson).toHaveBeenCalledWith("t", "user_Test", undefined);
-    expect(getSparkTraces).toHaveBeenCalledWith("t", "user_Test", "2026-11-30");
+    expect(getSparkPerson).toHaveBeenCalledWith("t", "user_Test", undefined, true);
+    expect(getSparkTraces).toHaveBeenCalledWith("t", "user_Test", "2026-11-30", undefined, true);
     expect(screen.getByRole("heading", { name: "sample@example.test" })).toBeInTheDocument();
-    expect(screen.getByText("No task traces for this UTC day.")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Show team" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("button", { name: "Retry this page" })).toBeInTheDocument();
+    expect(screen.getByText("No task traces read for this UTC upload day.")).toBeInTheDocument();
   });
 });

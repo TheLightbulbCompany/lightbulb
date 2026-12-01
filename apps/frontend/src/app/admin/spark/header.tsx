@@ -12,12 +12,14 @@ export function Header({
   team,
   generatedAt,
   activityThrough,
+  peopleQuery,
 }: {
   tab: SparkTab;
   days: SparkDays;
   team: boolean;
   generatedAt?: string;
   activityThrough?: string;
+  peopleQuery?: Record<string, string | undefined>;
 }) {
   const href = (nextTab: SparkTab, nextDays: SparkDays) =>
     `/spark?tab=${nextTab}&days=${nextDays}&team=${team ? 1 : 0}`;
@@ -36,8 +38,8 @@ export function Header({
           </p>
           {generatedAt ? <GeneratedTime timestamp={generatedAt} /> : null}
         </div>
-        {tab !== "people" ? <div className="flex flex-wrap items-center gap-3 text-sm">
-          <nav aria-label="Date range" className="flex flex-wrap gap-1 rounded-lg border border-border bg-card p-1">
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          {tab !== "people" ? <nav aria-label="Date range" className="flex flex-wrap gap-1 rounded-lg border border-border bg-card p-1">
             {([7, 30, 90] as const).map((range) => (
               <Link key={range} href={href(tab, range)} prefetch={false} aria-label={`Last ${range} days`}
                 aria-current={range === days ? "true" : undefined}
@@ -45,10 +47,13 @@ export function Header({
                 {range} days
               </Link>
             ))}
-          </nav>
+          </nav> : null}
           <form action="/spark" method="get">
             <input type="hidden" name="tab" value={tab} />
             <input type="hidden" name="days" value={days} />
+            {Object.entries(peopleQuery ?? {}).map(([name, value]) => value ? (
+              <input key={name} type="hidden" name={name} value={value} />
+            ) : null)}
             <button type="submit" role="switch" aria-checked={team} name="team" value={team ? "0" : "1"}
               className="flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 hover:bg-accent">
               <span aria-hidden="true" className={`flex h-4 w-7 items-center rounded-full border border-current px-0.5 ${team ? "justify-end bg-bulb text-midnight" : "justify-start text-muted-foreground"}`}>
@@ -57,7 +62,7 @@ export function Header({
               Show team
             </button>
           </form>
-        </div> : null}
+        </div>
       </div>
       <nav aria-label="Spark metrics" className="flex flex-wrap gap-x-2 border-b border-border text-sm">
         {tabs.map((item) => (

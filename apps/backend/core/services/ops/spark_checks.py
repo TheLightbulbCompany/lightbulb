@@ -9,6 +9,8 @@ from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid5
 
+from botocore.exceptions import ClientError
+
 from core.dynamodb import get_table, run_in_thread
 from core.observability.spark_events import NS
 from core.services import posthog_admin
@@ -16,6 +18,25 @@ from core.services.ops import spark_accounts, spark_money
 from core.services.ops.growth import _hogql_filter
 
 logger = logging.getLogger(__name__)
+
+_DYNAMODB_ERROR_CODES = frozenset(
+    {
+        "AccessDenied",
+        "AccessDeniedException",
+        "ExpiredToken",
+        "ExpiredTokenException",
+        "IncompleteSignatureException",
+        "InternalServerError",
+        "InvalidSignatureException",
+        "MissingAuthenticationToken",
+        "ProvisionedThroughputExceededException",
+        "RequestLimitExceeded",
+        "ResourceNotFoundException",
+        "ThrottlingException",
+        "UnrecognizedClientException",
+        "ValidationException",
+    }
+)
 
 _PAYING = "Paying people"
 _REVENUE = "Revenue yesterday"
@@ -346,7 +367,16 @@ async def _source(name, read):
         async with asyncio.timeout(18):
             return await read
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Nightly Spark check source %s unavailable: %s", name, type(exc).__name__)
+        diagnostic = type(exc).__name__
+        if name in {"DynamoDB", "DynamoDB voice sessions"} and isinstance(exc, ClientError):
+            code = exc.response.get("Error", {}).get("Code")
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            safe_code = code if isinstance(code, str) and code in _DYNAMODB_ERROR_CODES else "unclassified"
+            diagnostic += f" ({safe_code}"
+            if type(status) is int and 400 <= status <= 599:
+                diagnostic += f", HTTP {status}"
+            diagnostic += ")"
+        logger.warning("Nightly Spark check source %s unavailable: %s", name, diagnostic)
         return None
 
 

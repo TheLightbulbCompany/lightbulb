@@ -3,6 +3,7 @@ from hashlib import sha256
 from uuid import uuid5
 
 import pytest
+from botocore.exceptions import ClientError
 
 from core.observability.spark_events import NS
 from core.services.ops import spark_accounts, spark_checks, spark_money
@@ -238,3 +239,32 @@ async def test_voice_history_treats_no_pre_reset_events_as_zero(monkeypatch):
 
     monkeypatch.setattr(spark_checks.posthog_admin, "hogql", query)
     assert await spark_checks._voice_history() == {"user_new": (2000, 0), "user_old": (1300, 800)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "code", "status", "diagnostic"),
+    [
+        ("DynamoDB", "AccessDeniedException", 400, "AccessDeniedException, HTTP 400"),
+        ("DynamoDB voice sessions", "ResourceNotFoundException", 400, "ResourceNotFoundException, HTTP 400"),
+        ("DynamoDB", "private-code", "private-status", "unclassified"),
+        ("Stripe", "AccessDeniedException", 400, None),
+    ],
+)
+async def test_source_logs_only_safe_dynamodb_diagnostics(caplog, source, code, status, diagnostic):
+    async def fail():
+        raise ClientError(
+            {
+                "Error": {"Code": code, "Message": "private-aws-message"},
+                "ResponseMetadata": {"HTTPStatusCode": status, "RequestId": "private-request-id"},
+            },
+            "Scan",
+        )
+
+    assert await spark_checks._source(source, fail()) is None
+    assert f"source {source} unavailable: ClientError" in caplog.text
+    if diagnostic:
+        assert diagnostic in caplog.text
+    else:
+        assert "AccessDeniedException" not in caplog.text
+    assert "private-" not in caplog.text

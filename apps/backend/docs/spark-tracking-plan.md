@@ -9,12 +9,14 @@ directly through `apps/ios/src/core/events.ts`.
 `installId`, `appVersion`, `osVersion`, and `platform` as `install_id`, `app_version`, `os_version`,
 and `platform` (`mac`, `windows`, `ios`), and adds `product: spark` and the environment. Authenticated events
 use the Clerk user ID. The backend can merge earlier events from the random per-install ID into that person's
-history. Unknown events return 204, and usage events without a release version are dropped. The engine checks
+history. Unknown events return 204. Production drops usage events without a valid release version. The engine checks
 the complete property shape. The backend keeps individually valid properties, allowing fields omitted by older
 senders. The usage-data setting controls collection. App event properties use bounded values only.
 
 The dashboard numbers below refer to [Spark metrics](../core/services/ops/spark_metrics.py).
-“None” indicates that the dashboard currently has no count for that event.
+“None” indicates that the dashboard currently has no count for that event. The `first_tidy` sender existed
+in Spark 2.1.6 source and was gone by 2.1.7. If a retained build still sends it, the backend returns
+204 and skips capture. Public distribution and active use of that build are unverified.
 
 ## App events
 
@@ -22,9 +24,9 @@ The dashboard numbers below refer to [Spark metrics](../core/services/ops/spark_
 | --- | --- | --- | --- |
 | `analytics_optout_set` | Desktop engine or iOS changes usage-data collection | `on` (boolean, true enables collection) | None. Updates the backend setting. |
 | `app_first_launch` | Desktop engine or iOS first launches on an install | None | Install cohorts, funnel and time to first task |
-| `app_opened` | Desktop engine or iOS launches (desktop sends once per install per UTC day) | None | Opens and recent active installs |
+| `app_opened` | Desktop engine launches or iOS opens its sign-in and usage collection gate | None | Opens and recent active installs. The backend deduplicates this event per install and UTC day across platforms. |
 | `signin_started` | Mac starts a Clerk sign-in. The Windows hosted Clerk flow currently reports completion only. | `method` (`apple`, `google`, `email`) | None. The install funnel uses account identity. |
-| `signin_completed` | Mac, Windows and iOS observe a completed Clerk sign-in | `method` (same enum), `is_new_account` (boolean) | None. The install funnel uses account identity. |
+| `signin_completed` | Mac and Windows observe a completed Clerk sign-in. iOS attempts to emit after sign-in, subject to its usage-data gate. | Desktop sends `method` and `is_new_account`; iOS attempts `method: email`. | None. The install funnel uses account identity. |
 | `brain_signin_started` | Desktop engine starts brain sign-in | `provider` (`chatgpt`, `claude`), `needed_download` (boolean) | None |
 | `brain_chosen` | Desktop engine changes the selected brain | `provider` (same enum) | Install funnel and task success by provider |
 | `brain_signin_failed` | Desktop engine's brain sign-in fails | `provider`, `reason` (`signin`, `timeout`, `download`, `offline`, `space`, `no_plan`) | Setup brain sign-in failures |
@@ -59,7 +61,7 @@ through `spark_events.server_event` when account, billing, referral or voice sta
 
 | Event | Sender and trigger | Properties | Dashboard use |
 | --- | --- | --- | --- |
-| `spark_download_clicked` | Website download links call `trackSparkDownload` in `SparkDownload.tsx` | `source` (placement), `has_referral` (true if an invite code has valid syntax) | Downloads by placement. The browser supplies `environment` and `$host` for filtering. |
+| `spark_download_clicked` | Website download links call `trackSparkDownload` in `SparkDownload.tsx` | `source` (placement), `has_referral` (true for a syntactically valid invite code, absent otherwise) | Downloads by placement. The browser supplies `environment` and `$host` for filtering. |
 | `account_created` | Account router creates the Spark account | None | Money and trial cohorts |
 | `account_deleted` | Account router deletes a Spark account | None (personless) | None |
 | `trial_started` | Account router starts the trial clock | `days` (trial length) | Trial conversion and engagement |
@@ -70,7 +72,7 @@ through `spark_events.server_event` when account, billing, referral or voice sta
 | `payment_succeeded` | Stripe webhook records a paid Spark invoice | `amount_usd` (nonnegative), `interval` (`month`) | None. Billing event for monetization analysis. |
 | `payment_failed` | Stripe webhook records a failed Spark invoice payment | `amount_usd` (nonnegative) | None. Billing event for monetization analysis. |
 | `refund_issued` | Stripe webhook records a Spark refund | `amount_usd` (nonnegative) | None. Billing event for monetization analysis. |
-| `voice_session_ended` | Voice service records the end of a session | `seconds`, `kind`, `ended_reason`, `brain`, `platform`, `full_access`, `model`, `app_version`, optional `cost_usd` and `priced` (`usage`, `estimate`) | Voice conversations, usage, cost, adoption signals and trial engagement |
+| `voice_session_ended` | Voice service records the end of a session | `seconds`, `kind`, `ended_reason`, `cost_usd`, `priced` (`usage`, `estimate`), and client metadata when available (`brain`, `platform`, `full_access`, `model`, `app_version`) | Voice conversations, usage, cost, adoption signals and trial engagement |
 | `referral_applied` | Referral router processes a referral credit | `to` (`referrer`, `friend`, `capped`) | Invite days credited |
 | `referred_by_applied` | Referral router applies the invite to the friend | Person properties `spark_channel: referral`, `spark_referrer` written once | Invitee counts and install attribution |
 | `channel_applied` | Channel router validates a campaign code | Person property `spark_channel` written once | Install attribution |

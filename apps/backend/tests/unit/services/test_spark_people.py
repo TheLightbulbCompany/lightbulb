@@ -74,7 +74,8 @@ async def test_trace_listing_is_person_and_day_scoped_and_capped(monkeypatch):
 
 
 async def test_tool_usage_counts_tool_steps_and_caches_the_capped_sample(monkeypatch):
-    recent = AsyncMock(return_value=(["trace-key"], True, "data/traces/user_Test/"))
+    key = "data/traces/user_Test/2026-11-30/trace-key"
+    recent = AsyncMock(return_value=([key], True, "data/traces/user_Test/"))
     read = AsyncMock(
         return_value=[
             {
@@ -89,6 +90,7 @@ async def test_tool_usage_counts_tool_steps_and_caches_the_capped_sample(monkeyp
     )
     monkeypatch.setattr(spark_people, "_tool_cache", {})
     monkeypatch.setattr(spark_people, "_recent_keys", recent)
+    monkeypatch.setattr(spark_people, "_row", AsyncMock(return_value={"user_id": "user_Test"}))
     monkeypatch.setattr(spark_people, "_read_keys", read)
 
     for _ in range(2):
@@ -97,7 +99,64 @@ async def test_tool_usage_counts_tool_steps_and_caches_the_capped_sample(monkeyp
             "partial": True,
         }
     recent.assert_awaited_once()
-    read.assert_awaited_once_with(["trace-key"])
+    read.assert_awaited_once_with([key])
+
+
+@pytest.mark.parametrize("include_team", [False, True])
+@pytest.mark.parametrize("revoked", [None, {"os_deleted_at": 1}, {"os_analytics_off": True}])
+async def test_tool_sample_and_cache_respect_live_eligibility(monkeypatch, include_team, revoked):
+    root = "data/traces/"
+    person = f"{root}user_Test/"
+    missing = f"{root}user_Missing/"
+    today = datetime.now(timezone.utc).date()
+    row = {"user_id": "user_Test"}
+    listed = []
+
+    def listing(prefix, limit, **options):
+        listed.append(prefix)
+        if prefix == root:
+            return {"CommonPrefixes": [{"Prefix": person}, {"Prefix": missing}]}
+        if prefix in (person, missing):
+            return {"CommonPrefixes": [{"Prefix": f"{prefix}{today}/"}]}
+        return {"Contents": [{"Key": f"{prefix}trace", "LastModified": today}]}
+
+    async def account(user_id):
+        return row if user_id == "user_Test" else None
+
+    async def read_keys(keys):
+        return [{"spans": [{"kind": "tool", "tool": "open_app"}]}] if keys else []
+
+    read = AsyncMock(side_effect=read_keys)
+    monkeypatch.setattr(spark_people, "_row", account)
+    monkeypatch.setattr(spark_people, "_list", listing)
+    monkeypatch.setattr(spark_people, "_read_keys", read)
+    monkeypatch.setattr(spark_people, "_tool_cache", {})
+
+    assert (await spark_people.top_tools(include_team))["tools"] == [{"name": "open_app", "count": 1}]
+    read.assert_awaited_once_with([f"{person}{today}/trace"])
+    assert missing not in listed
+
+    row = revoked
+    listed.clear()
+    read.reset_mock()
+    assert (await spark_people.top_tools(include_team))["tools"] == []
+    assert person not in listed
+    assert all(not call.args[0] for call in read.await_args_list)
+
+
+async def test_tool_cache_resamples_after_consent_changes_between_requests(monkeypatch):
+    key = "data/traces/user_Test/2026-11-30/trace-key"
+    recent = AsyncMock(side_effect=[([key], False, None), ([], False, None)])
+    row = {"user_id": "user_Test", "os_analytics_at": 1}
+    read = AsyncMock(side_effect=[[{"spans": [{"kind": "tool", "tool": "old_tool"}]}], []])
+    monkeypatch.setattr(spark_people, "_row", AsyncMock(return_value=row))
+    monkeypatch.setattr(spark_people, "_recent_keys", recent)
+    monkeypatch.setattr(spark_people, "_read_keys", read)
+    monkeypatch.setattr(spark_people, "_tool_cache", {})
+
+    assert (await spark_people.top_tools(True))["tools"] == [{"name": "old_tool", "count": 1}]
+    row["os_analytics_at"] = 3  # opted out, the purge ran, and they opted back in
+    assert (await spark_people.top_tools(True))["tools"] == []
 
 
 async def test_person_events_use_the_environment_and_bind_the_cursor(monkeypatch):
@@ -285,7 +344,12 @@ async def test_recent_sample_walks_past_excluded_and_stale_prefixes(monkeypatch)
         return {"CommonPrefixes": [{"Prefix": f"{outside}{today}/"}]} if path == outside else {}
 
     monkeypatch.setattr(spark_people, "_list", listing)
-    assert await spark_people._recent_keys(today, frozenset({"user_TeamEmail"}), None) == ([key], False, None)
+
+    async def row(user_id):
+        return {"email": "example@thelightbulb.company" if user_id == "user_TeamEmail" else ""}
+
+    monkeypatch.setattr(spark_people, "_row", row)
+    assert await spark_people._recent_keys(today, False, None) == ([key], False, None)
 
 
 async def test_busy_older_upload_day_cannot_hide_newer_files(monkeypatch):
@@ -308,7 +372,8 @@ async def test_busy_older_upload_day_cannot_hide_newer_files(monkeypatch):
     listing = Mock(side_effect=list_objects)
     monkeypatch.setattr(spark_people, "_list", listing)
 
-    keys, partial, resume = await spark_people._recent_keys(today, None, None)
+    monkeypatch.setattr(spark_people, "_row", AsyncMock(return_value={"user_id": "user_Test"}))
+    keys, partial, resume = await spark_people._recent_keys(today, True, None)
     assert keys[0] == newest["Key"]
     assert len(keys) == 200
     assert partial is True

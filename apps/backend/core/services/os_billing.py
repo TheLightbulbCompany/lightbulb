@@ -20,7 +20,6 @@ from core.config import settings
 from core.dynamodb import get_table, run_in_thread
 from core.observability import spark_events, spark_store
 from core.observability.metrics import put_metric
-from core.repositories import user_repo
 from core.services.service_token import _signing_key
 
 logger = logging.getLogger(__name__)
@@ -610,7 +609,17 @@ async def cancel_for_deleted_user(user_id: str) -> None:
     the caller keeps the row and can retry."""
     from core.voice import os_voice
 
-    row = await user_repo.get(user_id) or {}
+    # Revoke trace access before any external cleanup can block or fail. Keep the billing
+    # and session fields available for retries, and use the same atomic write to read them.
+    row = (
+        await run_in_thread(
+            _users().update_item,
+            Key={"user_id": user_id},
+            UpdateExpression="SET os_deleted_at = if_not_exists(os_deleted_at, :now)",
+            ExpressionAttributeValues={":now": _now()},
+            ReturnValues="ALL_NEW",
+        )
+    )["Attributes"]
     # An issued Checkout Session could still become a subscription for the deleted account: expire it first.
     if await _retire_pending(row.get("os_checkout_session_id")) == page("expired"):
         raise RuntimeError(f"spark checkout session {row['os_checkout_session_id']} still open")

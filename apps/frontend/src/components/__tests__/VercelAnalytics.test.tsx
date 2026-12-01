@@ -12,10 +12,17 @@ describe("VercelAnalytics", () => {
   afterEach(() => {
     props.beforeSend = undefined;
     vi.unstubAllGlobals();
+    window.history.replaceState(null, "", "/");
   });
 
   it("does not mount the SDK on the admin host", () => {
     vi.stubGlobal("location", { ...window.location, host: "admin.thelightbulb.company" });
+    render(<VercelAnalytics />);
+    expect(props.beforeSend).toBeUndefined();
+  });
+
+  it("does not mount the SDK on an admin path", () => {
+    window.history.replaceState(null, "", "/admin/spark");
     render(<VercelAnalytics />);
     expect(props.beforeSend).toBeUndefined();
   });

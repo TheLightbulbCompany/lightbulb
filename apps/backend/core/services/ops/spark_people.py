@@ -9,6 +9,7 @@ import time
 import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from itertools import zip_longest
 
@@ -227,11 +228,22 @@ async def _row(user_id: str) -> dict | None:
     return (await run_in_thread(get_table("users").get_item, Key={"user_id": user_id}, ConsistentRead=True)).get("Item")
 
 
-async def trace_visible(user_id: str, include_team: bool) -> bool:
+# Keep the consent version with a sample so a withdrawal followed by an opt-in
+# cannot make labels from a purged object eligible for reuse.
+TraceConsent = tuple[object, object]
+
+
+async def trace_consent(user_id: str, include_team: bool) -> TraceConsent | None:
     row = await _row(user_id)
     if not row or row.get("os_deleted_at") or row.get("os_analytics_off"):
-        return False
-    return include_team or not spark_accounts.is_team(user_id, email=row.get("email") or "")
+        return None
+    if not include_team and spark_accounts.is_team(user_id, email=row.get("email") or ""):
+        return None
+    return row.get("created_at"), row.get("os_analytics_at")
+
+
+async def trace_visible(user_id: str, include_team: bool) -> bool:
+    return await trace_consent(user_id, include_team) is not None
 
 
 async def person(user_id: str, before: str | None, include_team: bool = False) -> dict | None:
@@ -516,9 +528,7 @@ async def _person_sample(prefix: str, first: date, today: date) -> tuple[list[di
     return items, capped
 
 
-async def _recent_keys(
-    today: date, excluded: frozenset[str] | None, start_after: str | None
-) -> tuple[list[str], bool, str | None]:
+async def _recent_keys(today: date, include_team: bool, start_after: str | None) -> tuple[list[str], bool, str | None]:
     # Jump directly to the seven-day range within each person prefix. Stale prefixes use
     # one listing each and no object reads. Traverse multiple person pages before sampling.
     first = today - timedelta(days=6)
@@ -531,13 +541,10 @@ async def _recent_keys(
         prefixes = [item["Prefix"] for item in people.get("CommonPrefixes", [])]
         if prefixes:
             resume = prefixes[-1]
-        if excluded is not None:
-            prefixes = [
-                prefix
-                for prefix in prefixes
-                if (user_id := prefix.split("/")[-2]) not in excluded and not spark_accounts.is_team(user_id)
-            ]
-        samples = await asyncio.gather(*(_person_sample(prefix, first, today) for prefix in prefixes))
+        visible = await asyncio.gather(*(trace_visible(prefix.split("/")[-2], include_team) for prefix in prefixes))
+        samples = await asyncio.gather(
+            *(_person_sample(prefix, first, today) for prefix, allowed in zip(prefixes, visible) if allowed)
+        )
         for items, partial in samples:
             keys.extend(items)
             capped |= partial
@@ -553,17 +560,41 @@ async def _recent_keys(
     return [item["Key"] for item in keys[:OBJECTS]], capped or len(keys) > OBJECTS, resume
 
 
+@dataclass(frozen=True)
+class _ToolSample:
+    expires: float
+    result: dict
+    resume: str | None
+    consent: dict[str, TraceConsent]
+
+
 _tool_lock = asyncio.Lock()
-_tool_cache: dict[bool, tuple[float, dict, str | None]] = {}
+_tool_cache: dict[bool, _ToolSample] = {}
+
+
+async def _sample_consent(owners: set[str], include_team: bool) -> dict[str, TraceConsent]:
+    user_ids = sorted(owners)
+    versions = await asyncio.gather(*(trace_consent(user_id, include_team) for user_id in user_ids))
+    return {user_id: version for user_id, version in zip(user_ids, versions) if version is not None}
 
 
 async def top_tools(include_team: bool) -> dict:
     async with _tool_lock:
-        if (cached := _tool_cache.get(include_team)) and cached[0] > time.monotonic():
-            return cached[1]
-        excluded = None if include_team else spark_accounts.excluded_distinct_ids(await spark_accounts.account_rows())
-        keys, capped, resume = await _recent_keys(datetime.now(UTC).date(), excluded, cached[2] if cached else None)
-        tasks = await _read_keys(keys)
+        cached = _tool_cache.get(include_team)
+        if cached and cached.expires > time.monotonic():
+            if await _sample_consent(set(cached.consent), include_team) == cached.consent:
+                return cached.result
+            del _tool_cache[include_team]
+            cached = None
+
+        keys, capped, resume = await _recent_keys(
+            datetime.now(UTC).date(), include_team, cached.resume if cached else None
+        )
+        consent = await _sample_consent({key.split("/")[2] for key in keys}, include_team)
+        tasks = await _read_keys([key for key in keys if key.split("/")[2] in consent])
+        if await _sample_consent(set(consent), include_team) != consent:
+            return {"tools": [], "partial": True}
+
         counts = Counter(
             span["tool"] for task in tasks for span in task.get("spans", []) if span["kind"] == "tool" and span["tool"]
         )
@@ -574,5 +605,5 @@ async def top_tools(include_team: bool) -> dict:
             ],
             "partial": capped or any("error" in task or task.get("detail_partial") for task in tasks),
         }
-        _tool_cache[include_team] = (time.monotonic() + 900, result, resume)
+        _tool_cache[include_team] = _ToolSample(time.monotonic() + 900, result, resume, consent)
         return result

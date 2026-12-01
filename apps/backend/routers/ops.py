@@ -81,11 +81,15 @@ async def get_spark_traces(
     except ValueError:
         raise HTTPException(422, "Invalid UTC day") from None
     try:
-        if not await spark_people.trace_visible(user_id, team == "1"):
-            raise HTTPException(404, "Trace account unavailable")
-        return await asyncio.wait_for(
-            spark_people.traces(user_id, day, task, exact_upload=exact_upload == "1"), timeout=22
-        )
+        async with asyncio.timeout(22):
+            include_team = team == "1"
+            consent = await spark_people.trace_consent(user_id, include_team)
+            if consent is None:
+                raise HTTPException(404, "Trace account unavailable")
+            result = await spark_people.traces(user_id, day, task, exact_upload=exact_upload == "1")
+            if await spark_people.trace_consent(user_id, include_team) != consent:
+                raise HTTPException(404, "Trace account unavailable")
+            return result
     except (BotoCoreError, ClientError, TimeoutError):
         raise HTTPException(503, "Trace store unavailable") from None
 

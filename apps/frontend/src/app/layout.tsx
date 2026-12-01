@@ -67,7 +67,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <ClerkProvider appearance={clerkAppearance}>
+    <ClerkProvider appearance={clerkAppearance} telemetry={false}>
       {/* suppressHydrationWarning: THEME_SCRIPT writes data-lb-theme onto
           <html> for returning dark-mode visitors, which the server markup
           does not carry. */}

@@ -58,6 +58,17 @@ it("a second throw shows the screen, with an email link to support, and both are
   expect(captureException).toHaveBeenCalledTimes(2);
 });
 
+it("does not report an admin error after navigating to a public page", () => {
+  window.history.replaceState(null, "", "/admin/spark");
+  function AdminError(): never {
+    throw new Error("admin error");
+  }
+  render(<ErrorBoundary><AdminError /></ErrorBoundary>);
+  window.history.replaceState(null, "", "/");
+  vi.advanceTimersByTime(REPORT_DELAY_MS);
+  expect(captureException).not.toHaveBeenCalled();
+});
+
 it("recognises chunk failures and nothing else", () => {
   expect(isChunkLoadError(new TypeError("Failed to fetch dynamically imported module: /x.js"))).toBe(true);
   expect(isChunkLoadError(Object.assign(new Error("x"), { name: "ChunkLoadError" }))).toBe(true);

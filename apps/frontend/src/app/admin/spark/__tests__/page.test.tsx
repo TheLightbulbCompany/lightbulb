@@ -3,12 +3,14 @@ import { renderToString } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getSpark = vi.fn();
+const getSparkCheckStatus = vi.fn();
 const getSparkPerson = vi.fn();
 const getSparkTraces = vi.fn();
 const getSparkTools = vi.fn();
 vi.mock("@clerk/nextjs/server", () => ({ auth: async () => ({ getToken: async () => "t" }) }));
 vi.mock("../../_lib/api", () => ({
   getSpark: (...a: unknown[]) => getSpark(...a),
+  getSparkCheckStatus: (...a: unknown[]) => getSparkCheckStatus(...a),
   getSparkPerson: (...a: unknown[]) => getSparkPerson(...a),
   getSparkTraces: (...a: unknown[]) => getSparkTraces(...a),
   getSparkTools: (...a: unknown[]) => getSparkTools(...a),
@@ -251,6 +253,7 @@ describe("spark page", () => {
 });
 
 describe("Spark People page", () => {
+  beforeEach(() => getSparkCheckStatus.mockReset());
   it("uses exact upload lookup for summary links and nearby lookup for timeline links", async () => {
     getSparkPerson.mockResolvedValue({
       account: { user_id: "user_Test", created: 0, status: "trialing", voice_s: 0 },
@@ -277,8 +280,9 @@ describe("Spark People page", () => {
     expect(getSparkTraces).toHaveBeenLastCalledWith("t", "user_Test", "2026-11-29", "dlg_sample", false, false);
   });
 
-  it("loads the selected person and day independently of metrics", async () => {
+  it.each([true, false, null])("loads traces and displays nightly status when available (%s)", async (warning) => {
     getSpark.mockClear();
+    getSparkCheckStatus.mockResolvedValue(warning === null ? null : { needs_attention: warning });
     getSparkPerson.mockResolvedValue({
       account: { user_id: "user_Test", email: "sample@example.test", created: 0, status: "trialing", trial_ends: null, voice_s: 0 },
       stripe: null, timeline: [], next_before: null, events_error: null,
@@ -286,6 +290,10 @@ describe("Spark People page", () => {
     getSparkTraces.mockResolvedValue({ tasks: [], partial: false });
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "people", user: "user_Test", day: "2026-11-30", team: "1" }) }));
     expect(getSpark).not.toHaveBeenCalled();
+    expect(getSparkCheckStatus).toHaveBeenCalledWith("t");
+    const status = screen.queryByRole("link", { name: "Nightly data checks need attention" });
+    if (warning) expect(status).toHaveAttribute("href", "/spark?tab=money&days=7&team=1#data-checks");
+    else expect(status).toBeNull();
     expect(getSparkPerson).toHaveBeenCalledWith("t", "user_Test", undefined, true);
     expect(getSparkTraces).toHaveBeenCalledWith("t", "user_Test", "2026-11-30", undefined, true, false);
     expect(screen.getByRole("heading", { name: "sample@example.test" })).toBeInTheDocument();

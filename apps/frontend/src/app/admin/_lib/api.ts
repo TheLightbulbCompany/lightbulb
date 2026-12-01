@@ -288,6 +288,10 @@ type TaskTrace = TraceSummary & {
 export type Trace = TraceSummary | TaskTrace | { task_id: string; upload_day: string; error: "unreadable" | "missing" };
 export type Traces = { tasks: Trace[]; partial: boolean };
 
+export function getSparkCheckStatus(token: string) {
+  return adminFetch<{ needs_attention: boolean }>(token, "/ops/spark/check-status");
+}
+
 export function getSparkPerson(token: string, userId: string, before: string | undefined, team: boolean) {
   const query = new URLSearchParams({ team: team ? "1" : "0" });
   if (before) query.set("before", before);

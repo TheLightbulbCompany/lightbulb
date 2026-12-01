@@ -788,8 +788,7 @@ async def compute(include_team: bool = False, *, days: int = 7) -> _Payload:
 
     data, state, errors = payload
     if data and (report := data.get("checks")) and report["ran_at"]:
-        stamp = datetime.fromisoformat(report["ran_at"])
-        stale = datetime.now(timezone.utc) - stamp > spark_check_report.FRESH_FOR
+        stale = spark_check_report.is_stale(report["ran_at"], datetime.now(timezone.utc))
         return {**data, "checks": {**report, "stale": stale}}, state, errors
     return payload
 

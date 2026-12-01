@@ -3,7 +3,7 @@ import { auth } from "@clerk/nextjs/server";
 import { Card } from "@/components/admin/Card";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
 
-import { getSpark, getSparkPerson, getSparkTools, getSparkTraces } from "../_lib/api";
+import { getSpark, getSparkCheckStatus, getSparkPerson, getSparkTools, getSparkTraces } from "../_lib/api";
 import { Growth } from "./growth";
 import { Header, type SparkTab } from "./header";
 import { Money } from "./money";
@@ -48,14 +48,15 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
     const selected = typeof query?.task === "string" ? query.task : undefined;
     const exactUpload = Boolean(selected) && query?.exact_upload === "1";
     const before = typeof query?.before === "string" ? query.before : undefined;
-    const [history, traces] = await Promise.all([
+    const [history, traces, status] = await Promise.all([
       token && user ? getSparkPerson(token, user, before, team) : null,
       token && user ? getSparkTraces(token, user, day, selected, team, exactUpload) : null,
+      token ? getSparkCheckStatus(token) : null,
     ]);
-    // Person and trace history loads independently of the aggregate metrics and nightly report.
+    // The status read keeps People independent of aggregate metrics.
     return (
       <div className="space-y-6">
-        <Header tab={tab} days={days} team={team} peopleQuery={{ user, day, task: selected, before, exact_upload: exactUpload ? "1" : undefined }} />
+        <Header tab={tab} days={days} team={team} checksWarning={status?.needs_attention} peopleQuery={{ user, day, task: selected, before, exact_upload: exactUpload ? "1" : undefined }} />
         <People user={user} history={history} day={day} traces={traces} selected={selected} exactUpload={exactUpload} before={before} team={team} days={days} />
       </div>
     );

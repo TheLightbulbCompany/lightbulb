@@ -107,6 +107,10 @@ def _read_latest():
     return stamp, list(checks.values())
 
 
+def is_stale(checked_at: str, now: datetime) -> bool:
+    return now - datetime.fromisoformat(checked_at) > FRESH_FOR
+
+
 async def latest(now: datetime) -> dict | None:
     if settings.ENVIRONMENT != "prod":
         return None

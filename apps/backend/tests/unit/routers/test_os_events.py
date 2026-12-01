@@ -36,7 +36,6 @@ VALID = {
     "first_conversation": {},
     "task_started": {"task_id": TASK_ID, "source": "voice", "talk_kind": "none"},
     "task_completed": {"task_id": TASK_ID, "source": "typed", "seconds_bucket": "lt30"},
-    "first_tidy": {"outcome": "already_tidy"},
     "task_failed": {"task_id": TASK_ID, "reason": "unreachable"},
     "analytics_optout_set": {"on": False},
     "onboarding_step": {"step": "say_hi", "action": "skipped"},
@@ -171,7 +170,6 @@ ENGINE_TABLE = {
     "brain_signin_failed": ["provider", "reason"],
     "brain_signin_started": ["needed_download", "provider"],
     "first_conversation": [],
-    "first_tidy": ["outcome"],
     "full_access_set": ["on"],
     "heard_from_answered": ["choice"],
     "manage_subscription_clicked": [],
@@ -414,6 +412,7 @@ async def test_a_bad_platform_is_omitted(ph, ddb):
 async def test_unknown_event_is_204_and_sends_nothing(ph, ddb):
     assert (await send("screen_read", {"text": "hi"})).status_code == 204
     assert (await send(42)).status_code == 204
+    assert (await send("first_tidy", {"outcome": "already_tidy"})).status_code == 204
     assert ph.captures == []
 
 

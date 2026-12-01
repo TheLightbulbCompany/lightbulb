@@ -9,11 +9,12 @@ const linkStyle = "text-foreground underline underline-offset-2";
 const inputStyle = "rounded-md border border-border bg-background px-3 py-2";
 const buttonStyle = "cursor-pointer rounded-md border border-border px-3 py-2 hover:bg-accent";
 
-function peopleHref(user: string, team: boolean, days: SparkDays, day?: string, task?: string, before?: string) {
+function peopleHref(user: string, team: boolean, days: SparkDays, day?: string, task?: string, before?: string, exactUpload = false) {
   const query = new URLSearchParams({ tab: "people", user, team: team ? "1" : "0", days: String(days) });
   if (day) query.set("day", day);
   if (task) query.set("task", task);
   if (before) query.set("before", before);
+  if (exactUpload) query.set("exact_upload", "1");
   return `/spark?${query}`;
 }
 
@@ -26,7 +27,7 @@ function dateAt(epoch: number) {
 }
 
 export function People({
-  email, matches, user, history, day, traces, selected, before, team, days,
+  email, matches, user, history, day, traces, selected, exactUpload, before, team, days,
 }: {
   email?: string;
   matches: Account[] | null;
@@ -35,6 +36,7 @@ export function People({
   day?: string;
   traces: Traces | null;
   selected?: string;
+  exactUpload?: boolean;
   before?: string;
   team: boolean;
   days: SparkDays;
@@ -96,13 +98,13 @@ export function People({
             </ol>
             {history.events_error || history.stripe === null ? (
               <form action="/spark" method="get" className="mt-3">
-                {Object.entries({ tab: "people", user: account.user_id, team: team ? "1" : "0", days, day, task: selected, before })
+                {Object.entries({ tab: "people", user: account.user_id, team: team ? "1" : "0", days, day, task: selected, before, exact_upload: exactUpload ? "1" : undefined })
                   .map(([name, value]) => value ? <input key={name} type="hidden" name={name} value={value} /> : null)}
                 <button className={buttonStyle}>Retry this page</button>
               </form>
             ) : null}
             {history.next_before ? (
-              <Link prefetch={false} className={`mt-3 inline-block text-sm ${linkStyle}`} href={peopleHref(account.user_id, team, days, day, selected, history.next_before)}>Older activity</Link>
+              <Link prefetch={false} className={`mt-3 inline-block text-sm ${linkStyle}`} href={peopleHref(account.user_id, team, days, day, selected, history.next_before, exactUpload)}>Older activity</Link>
             ) : null}
           </Card>
           <div id="trace-viewer" className="space-y-3">
@@ -118,8 +120,8 @@ export function People({
               </label>
               <button className={buttonStyle}>Load traces</button>
             </form>
-            <TraceViewer traces={traces} selected={selected}
-              taskHref={(uploadDay, task) => peopleHref(account.user_id, team, days, uploadDay, task, before) + "#trace-viewer"} />
+            <TraceViewer traces={traces} selected={selected} exactUpload={exactUpload}
+              taskHref={(uploadDay, task) => peopleHref(account.user_id, team, days, uploadDay, task, before, true) + "#trace-viewer"} />
           </div>
         </>
       ) : null}

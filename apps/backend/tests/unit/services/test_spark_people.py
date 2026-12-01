@@ -182,6 +182,44 @@ async def test_exact_trace_uses_upload_day_and_does_not_return_other_task_detail
     }
 
 
+async def test_listed_trace_reopens_with_busy_nearby_partitions(monkeypatch):
+    user = "user_Test"
+    day = "2026-11-30"
+    selected = f"dlg_{day}_023"
+    listing = Mock(
+        side_effect=lambda prefix, limit: {
+            "Contents": [{"Key": f"{prefix}{index:03}"} for index in range(limit)],
+            "IsTruncated": True,
+        }
+    )
+
+    def read(key):
+        _, upload_day, index = key.rsplit("/", 2)
+        return [
+            {
+                "task_id": f"dlg_{upload_day}_{index}",
+                "started": f"{upload_day}T00:00:00Z",
+                "duration_ms": 50,
+                "status": "done",
+                "spans": [{"name": "step"}],
+            }
+        ]
+
+    monkeypatch.setattr(spark_people, "_list", listing)
+    monkeypatch.setattr(spark_people, "_read_object", read)
+
+    summaries = await spark_people.traces(user, day)
+    assert next(row for row in summaries["tasks"] if row["task_id"] == selected)["upload_day"] == day
+    assert await spark_people.traces(user, day, selected) == {"tasks": [], "partial": True}
+
+    listing.reset_mock()
+    detail = await spark_people.traces(user, day, selected, exact_upload=True)
+    assert [row["task_id"] for row in detail["tasks"]] == [selected]
+    assert detail["tasks"][0]["spans"] == [{"name": "step"}]
+    assert detail["partial"] is True
+    listing.assert_called_once_with(f"data/traces/{user}/{day}/", 200)
+
+
 async def test_s3_permission_error_is_not_a_corrupt_trace(monkeypatch):
     client = Mock()
     client.get_object.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")

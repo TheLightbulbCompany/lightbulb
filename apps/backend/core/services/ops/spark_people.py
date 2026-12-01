@@ -389,10 +389,10 @@ async def _read_keys(keys: list[str], *, summaries: bool = False, selected: str 
     return sorted((task for _, task in tasks.values()), key=lambda task: task.get("started", ""), reverse=True)
 
 
-async def traces(user_id: str, day: str, selected: str | None = None) -> dict:
+async def traces(user_id: str, day: str, selected: str | None = None, *, exact_upload: bool = False) -> dict:
     anchor = date.fromisoformat(day)
     days = [anchor]
-    if selected:
+    if selected and not exact_upload:
         # PostHog records activity time, while S3 keys use server upload time.
         # Check through a week of delayed uploads and one day of clock skew.
         days = [

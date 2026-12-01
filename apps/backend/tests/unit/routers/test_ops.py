@@ -218,8 +218,9 @@ def test_person_trace_lookup_passes_exact_task_and_team_selection(app, client, m
     headers = _auth("clerk-token")
     assert client.get(url, headers=headers).status_code == 404
     traces.assert_not_awaited()
-    response = client.get(f"{url}&team=1", headers=headers)
+    assert client.get(f"{url}&exact_upload=invalid", headers=headers).status_code == 422
+    response = client.get(f"{url}&team=1&exact_upload=1", headers=headers)
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "private, no-store"
     assert response.json() == {"tasks": [], "partial": True}
-    traces.assert_awaited_once_with("user_Test", "2026-11-30", "dlg_sample")
+    traces.assert_awaited_once_with("user_Test", "2026-11-30", "dlg_sample", exact_upload=True)

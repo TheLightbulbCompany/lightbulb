@@ -291,9 +291,10 @@ export function getSparkPerson(token: string, userId: string, before: string | u
   return adminFetch<PersonHistory>(token, `/ops/spark/people/${encodeURIComponent(userId)}?${query}`);
 }
 
-export function getSparkTraces(token: string, userId: string, day: string, task: string | undefined, team: boolean) {
+export function getSparkTraces(token: string, userId: string, day: string, task: string | undefined, team: boolean, exactUpload: boolean) {
   const query = new URLSearchParams({ team: team ? "1" : "0" });
   if (task) query.set("task", task);
+  if (exactUpload) query.set("exact_upload", "1");
   return adminFetch<Traces>(token, `/ops/spark/traces/${encodeURIComponent(userId)}/${encodeURIComponent(day)}?${query}`);
 }
 

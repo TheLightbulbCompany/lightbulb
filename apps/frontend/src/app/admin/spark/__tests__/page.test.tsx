@@ -247,6 +247,32 @@ describe("spark page", () => {
 });
 
 describe("Spark People page", () => {
+  it("uses exact upload lookup for summary links and nearby lookup for timeline links", async () => {
+    getSparkPerson.mockResolvedValue({
+      account: { user_id: "user_Test", created: 0, status: "trialing", voice_s: 0 },
+      stripe: null, next_before: null, events_error: null,
+      timeline: [{ at: "2026-11-29T23:59:00Z", label: "Task started", task_id: "dlg_sample" }],
+    });
+    getSparkTraces.mockResolvedValue({ partial: false, tasks: [{
+      task_id: "dlg_sample", upload_day: "2026-11-30", started: "2026-11-29T23:59:00Z",
+      status: "done", duration_ms: 50,
+    }] });
+    const { unmount } = render(await AdminSparkPage({ searchParams: Promise.resolve({
+      tab: "people", user: "user_Test", day: "2026-11-30",
+    }) }));
+    const [summary, timeline] = ["View task details", "View trace"].map((name) =>
+      new URL(screen.getByRole("link", { name }).getAttribute("href")!, "https://example.test").searchParams
+    );
+    expect(summary.get("exact_upload")).toBe("1");
+    expect(timeline.has("exact_upload")).toBe(false);
+    unmount();
+
+    await AdminSparkPage({ searchParams: Promise.resolve(Object.fromEntries(summary)) });
+    expect(getSparkTraces).toHaveBeenLastCalledWith("t", "user_Test", "2026-11-30", "dlg_sample", false, true);
+    await AdminSparkPage({ searchParams: Promise.resolve(Object.fromEntries(timeline)) });
+    expect(getSparkTraces).toHaveBeenLastCalledWith("t", "user_Test", "2026-11-29", "dlg_sample", false, false);
+  });
+
   it("loads the selected person and day independently of metrics", async () => {
     getSpark.mockClear();
     getSparkPerson.mockResolvedValue({
@@ -257,7 +283,7 @@ describe("Spark People page", () => {
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "people", user: "user_Test", day: "2026-11-30", team: "1" }) }));
     expect(getSpark).not.toHaveBeenCalled();
     expect(getSparkPerson).toHaveBeenCalledWith("t", "user_Test", undefined, true);
-    expect(getSparkTraces).toHaveBeenCalledWith("t", "user_Test", "2026-11-30", undefined, true);
+    expect(getSparkTraces).toHaveBeenCalledWith("t", "user_Test", "2026-11-30", undefined, true, false);
     expect(screen.getByRole("heading", { name: "sample@example.test" })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Show team" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("button", { name: "Retry this page" })).toBeInTheDocument();

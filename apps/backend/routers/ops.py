@@ -70,6 +70,7 @@ async def get_spark_traces(
     response: Response,
     _auth: Admin,
     task: Annotated[str | None, Query(pattern=spark_people.TASK_ID)] = None,
+    exact_upload: Literal["0", "1"] = "0",
     team: Literal["0", "1"] = "0",
 ):
     _private(response)
@@ -80,7 +81,9 @@ async def get_spark_traces(
     try:
         if not await spark_people.trace_visible(user_id, team == "1"):
             raise HTTPException(404, "Trace account unavailable")
-        return await asyncio.wait_for(spark_people.traces(user_id, day, task), timeout=22)
+        return await asyncio.wait_for(
+            spark_people.traces(user_id, day, task, exact_upload=exact_upload == "1"), timeout=22
+        )
     except (BotoCoreError, ClientError, TimeoutError):
         raise HTTPException(503, "Trace store unavailable") from None
 

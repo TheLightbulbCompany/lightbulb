@@ -6,9 +6,10 @@ import type { Traces, TraceSpan } from "../_lib/api";
 
 const ms = (value: number) => `${value.toLocaleString("en-US", { maximumFractionDigits: 2 })} ms`;
 
-export function TraceViewer({ traces, selected, taskHref }: {
+export function TraceViewer({ traces, selected, exactUpload, taskHref }: {
   traces: Traces | null;
   selected?: string;
+  exactUpload?: boolean;
   taskHref: (uploadDay: string, task: string) => string;
 }) {
   const found = traces?.tasks.some((trace) => !("error" in trace) && trace.task_id === selected);
@@ -17,7 +18,7 @@ export function TraceViewer({ traces, selected, taskHref }: {
       {traces === null ? <p className="text-sm text-muted-foreground">Trace store unavailable.</p> : null}
       {traces?.partial ? <p className="text-sm text-muted-foreground">Trace results are partial. The read limit or an unreadable file may affect coverage.</p> : null}
       {traces && selected && !found ? (
-        <p className="text-sm text-muted-foreground">This task was not found in the nearby upload days checked.</p>
+        <p className="text-sm text-muted-foreground">This task was not found {exactUpload ? "on this UTC upload day" : "in the nearby upload days checked"}.</p>
       ) : null}
       {traces?.tasks.length === 0 && !selected ? (
         <p className="text-sm text-muted-foreground">No task traces read for this UTC upload day.</p>

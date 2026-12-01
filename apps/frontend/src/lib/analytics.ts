@@ -49,6 +49,17 @@ export function init(apiKey: string, options: Parameters<typeof posthog.init>[1]
   posthog.init(apiKey, options);
 }
 
+export function watchCaptureConsent(apiKey: string): () => void {
+  const onStorage = (event: StorageEvent) => {
+    // PostHog uses this default consent key with localStorage. Inspect the
+    // event itself so a quick opt-out followed by opt-in still drops the touch.
+    if (event.key === `__ph_opt_in_out_${apiKey}` && event.newValue === "0") clearSparkFirstTouch();
+  };
+  window.addEventListener("storage", onStorage);
+  if (isLoaded() && posthog.has_opted_out_capturing()) clearSparkFirstTouch();
+  return () => window.removeEventListener("storage", onStorage);
+}
+
 /** Capture a product event. A no-op on the server and until PostHog has loaded (no key set). */
 export function capture(event: AnalyticsEvent, properties?: Record<string, unknown>): void {
   if (typeof window === "undefined" || !isLoaded()) return;
@@ -69,6 +80,22 @@ export function captureException(error: unknown, properties?: Record<string, unk
 }
 
 const SPARK_FIRST_TOUCH = "spark.web.first_touch";
+const SPARK_FIRST_TOUCH_VERSION = 1;
+
+function clearSparkFirstTouch(): void {
+  try {
+    window.localStorage.removeItem(SPARK_FIRST_TOUCH);
+  } catch {
+    // Browser storage is blocked.
+  }
+}
+
+/** Withdraw analytics consent and forget any pending anonymous attribution. */
+export function optOutCapturing(): void {
+  if (typeof window === "undefined") return;
+  clearSparkFirstTouch();
+  if (isLoaded()) posthog.opt_out_capturing();
+}
 const UTM_FIELDS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "utm_id"];
 
 /** Retain the first eligible landing until the browser identifies. Referrer stores only the external origin. */
@@ -83,18 +110,22 @@ export function recordSparkFirstTouch(): void {
       window.localStorage.removeItem(SPARK_FIRST_TOUCH);
       return;
     }
-    if (window.localStorage.getItem(SPARK_FIRST_TOUCH) !== null) return;
+    const pending = window.localStorage.getItem(SPARK_FIRST_TOUCH);
+    if (pending && JSON.parse(pending)?.version === SPARK_FIRST_TOUCH_VERSION) return;
     const params = new URLSearchParams(search);
-    const properties: Record<string, string> = { spark_first_utm_source: "" };
+    const properties: Record<string, string | number> = {
+      at: new Date().toISOString(),
+      version: SPARK_FIRST_TOUCH_VERSION,
+    };
     for (const field of UTM_FIELDS) {
       const value = params.get(field)?.trim();
-      if (value && /^[\p{L}\p{N} _.-]{1,160}$/u.test(value)) properties[`spark_first_${field}`] = value;
+      if (value && /^[\p{L}\p{N} _.-]{1,160}$/u.test(value)) properties[field] = value;
     }
     if (document.referrer) {
       const referrer = new URL(document.referrer);
       if (["https:", "http:"].includes(referrer.protocol) &&
           !["thelightbulb.company", "www.thelightbulb.company"].includes(referrer.hostname)) {
-        properties.spark_first_referrer = referrer.origin;
+        properties.referrer = referrer.origin;
       }
     }
     window.localStorage.setItem(SPARK_FIRST_TOUCH, JSON.stringify(properties));
@@ -112,7 +143,10 @@ export function identify(distinctId: string, properties?: Record<string, unknown
       const raw = window.localStorage.getItem(SPARK_FIRST_TOUCH);
       if (raw) {
         window.localStorage.removeItem(SPARK_FIRST_TOUCH);
-        if (!posthog.has_opted_out_capturing()) firstTouch = JSON.parse(raw);
+        if (!posthog.has_opted_out_capturing() && JSON.parse(raw)?.version === SPARK_FIRST_TOUCH_VERSION) {
+          // A single $set_once value also locks in a direct landing.
+          firstTouch = { spark_first_touch: raw };
+        }
       }
     } catch {
       // Identify normally when browser storage is blocked.
@@ -124,6 +158,7 @@ export function identify(distinctId: string, properties?: Record<string, unknown
 
 /** Clear the bound person on sign-out. */
 export function reset(): void {
-  if (typeof window === "undefined" || !isLoaded()) return;
-  posthog.reset();
+  if (typeof window === "undefined") return;
+  clearSparkFirstTouch();
+  if (isLoaded()) posthog.reset();
 }

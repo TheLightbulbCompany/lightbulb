@@ -27,7 +27,6 @@ const DATA: SparkData = {
   brain_unavailable_installs_24h: 2,
   funnel: [{ step: "first launch", k: 4, n: 4 }],
   truncated: false,
-  downloads: [{ key: "hero", count: 7 }],
   channels: [{ channel: "referral", activated_24h: { k: 1, n: 2 } }],
   people: [
     { installed: "2026-11-22", platform: "mac", version: "1.0", provider: "claude", channel: "referral", furthest: "first task", last_task: null, email: "a@b.co" },

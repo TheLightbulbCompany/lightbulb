@@ -156,6 +156,7 @@ export type GrowthData = {
   through: string;
   steps: { label: string; n: number | null; of_prev: Kn | null }[];
   channels: { channel: string; installs: number }[] | null;
+  time_to_first_task?: ({ bucket: string } & Kn)[] | null;
 };
 
 export interface SparkData {
@@ -187,7 +188,6 @@ export interface SparkData {
   funnel: { step: string; k: number; n: number }[];
   /** installs query hit its row cap; older installs are missing. */
   truncated: boolean;
-  downloads: { key: string; count: number }[];
   channels: { channel: string; activated_24h: Kn }[];
   people: SparkPerson[];
   money?: MoneyData;

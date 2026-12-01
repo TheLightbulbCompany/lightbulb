@@ -167,6 +167,7 @@ def test_spark_accounts_failure_blocks_default_metrics_and_preserves_team_usage(
     assert body["data"]["unavailable"] == ["overview"]
     assert body["data"]["overview"] is None
     assert body["data"]["usage"]["voice_vs_typed"] == {"voice": 0, "typed": 0}
+    assert "downloads" not in body["data"]
     assert "private database details" not in response.text
     accounts.assert_awaited_once_with()
 

@@ -3,6 +3,15 @@ import { Card } from "@/components/admin/Card";
 import type { GrowthData } from "../_lib/api";
 import { kn, Table } from "./sections";
 
+const TASK_BUCKETS: Record<string, string> = {
+  lt5m: "< 5 min",
+  lt30m: "5 to < 30 min",
+  lt2h: "30 min to < 2 h",
+  lt24h: "2 to < 24 h",
+  later: "24 h or more",
+  unobserved: "No completion observed",
+};
+
 export function Growth({ data, days }: { data?: GrowthData; days: number }) {
   return (
     <div className="grid items-start gap-6 xl:grid-cols-2">
@@ -13,12 +22,16 @@ export function Growth({ data, days }: { data?: GrowthData; days: number }) {
               Last {days} days through {data.through.slice(0, 16).replace("T", " ")} UTC
             </p>
             <Table
-              head={["Step", "Reached", "Of previous step"]}
-              rows={data.steps.map(({ label, n, of_prev }) => [label, n ?? "Unavailable", kn(of_prev)])}
+              head={["Step", "Reached", "Overlap with prior step"]}
+              rows={data.steps.map(({ label, n, of_prev }, i) => [
+                label, n ?? "Unavailable", of_prev ? kn(of_prev) : i === 0 ? "—" : "Unavailable",
+              ])}
             />
             <p className="mt-3 text-xs text-muted-foreground">
-              Web counts cover people on Home and /os. Install steps follow first launches in the selected period.
-              Rates use people observed at both adjacent steps. Download clicks and installs have separate counts.
+              Web counts cover Home and /os. Download clicks cannot be reliably linked to installs.
+              Each released install counts separately. Overlap measures shared reach regardless of step order.
+              Sign-in uses current account links. Voice sessions, trial starts, and first paid Spark invoices
+              count toward linked installs launched by the time of the event.
             </p>
           </>
         ) : (
@@ -30,6 +43,21 @@ export function Growth({ data, days }: { data?: GrowthData; days: number }) {
           <Table head={["Channel", "Installs"]} rows={data.channels.map(({ channel, installs }) => [channel, installs])} />
         ) : (
           <p className="text-sm text-muted-foreground">Channel data is unavailable.</p>
+        )}
+      </Card>
+      <Card title="Time to first completed task">
+        {data?.time_to_first_task ? (
+          <>
+            <Table
+              head={["Elapsed time", "Installs"]}
+              rows={data.time_to_first_task.map((row) => [TASK_BUCKETS[row.bucket] ?? row.bucket, kn(row)])}
+            />
+            <p className="mt-3 text-xs text-muted-foreground">
+              Includes installs at least 24 hours old. Automated tasks are excluded.
+            </p>
+          </>
+        ) : (
+          <p className="text-sm text-muted-foreground">Task timing data is unavailable.</p>
         )}
       </Card>
     </div>

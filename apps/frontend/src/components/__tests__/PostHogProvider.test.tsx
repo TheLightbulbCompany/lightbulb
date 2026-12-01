@@ -9,6 +9,7 @@ const mockCaptureException = vi.fn();
 const mockIdentify = vi.fn();
 const mockOptedOut = vi.fn(() => false);
 const mockReset = vi.fn();
+const mockOptOut = vi.fn();
 const mockRegister = vi.fn();
 const mockStopRecording = vi.fn();
 const mockStartRecording = vi.fn();
@@ -35,6 +36,7 @@ vi.mock("posthog-js", () => {
     identify: mockIdentify,
     has_opted_out_capturing: mockOptedOut,
     reset: mockReset,
+    opt_out_capturing: mockOptOut,
     register: mockRegister,
     stopSessionRecording: mockStopRecording,
     startSessionRecording: mockStartRecording,
@@ -49,7 +51,7 @@ vi.mock("posthog-js/react", () => ({
 }));
 
 vi.mock("@clerk/nextjs", () => ({
-  useAuth: () => ({ isSignedIn: mockClerkState.isSignedIn, userId: mockClerkState.userId }),
+  useAuth: () => ({ isLoaded: true, isSignedIn: mockClerkState.isSignedIn, userId: mockClerkState.userId }),
   useUser: () => ({ user: mockClerkState.user }),
 }));
 
@@ -264,8 +266,11 @@ describe("PostHogProvider", () => {
 
       expect(mockIdentify).toHaveBeenCalledWith(
         "user_123", { email: undefined },
-        { spark_first_utm_source: "launch", spark_first_utm_campaign: "first", spark_first_referrer: "https://example.com" },
+        { spark_first_touch: expect.any(String) },
       );
+      expect(JSON.parse(mockIdentify.mock.calls[0][2].spark_first_touch)).toEqual({
+        at: expect.any(String), version: 1, utm_source: "launch", utm_campaign: "first", referrer: "https://example.com",
+      });
     } finally {
       referrer.mockRestore();
     }
@@ -285,6 +290,66 @@ describe("PostHogProvider", () => {
     rerender(<PostHogProvider><div /></PostHogProvider>);
 
     expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("forgets a pending landing when consent is withdrawn on a different route", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=private");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { optOutCapturing } = await import("@/lib/analytics");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+    navigate("/sign-in");
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    optOutCapturing();
+    expect(mockOptOut).toHaveBeenCalled();
+    mockOptedOut.mockReturnValue(false);
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("forgets a pending landing when another tab withdraws consent", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=private");
+    const { PostHogProvider } = await import("../PostHogProvider");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+
+    window.dispatchEvent(new StorageEvent("storage", { key: "__ph_opt_in_out_phc_test_key_123", newValue: "0" }));
+    navigate("/sign-in");
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("ignores a new campaign on an already signed-in landing", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    navigate("/os?utm_source=later");
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    const { PostHogProvider } = await import("../PostHogProvider");
+    render(<PostHogProvider><div /></PostHogProvider>);
+    expect(mockIdentify).toHaveBeenCalledWith("user_123", { email: undefined });
+  });
+
+  it("sends an atomic first-touch record even for a direct landing", async () => {
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+    const { PostHogProvider } = await import("../PostHogProvider");
+    navigate("/os");
+    const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
+    navigate("/os?utm_source=later");
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+    mockClerkState.isSignedIn = true;
+    mockClerkState.userId = "user_123";
+    rerender(<PostHogProvider><div /></PostHogProvider>);
+
+    expect(JSON.parse(mockIdentify.mock.calls[0][2].spark_first_touch)).toEqual({
+      at: expect.any(String), version: 1,
+    });
   });
 
   it("sends no $pageview and no landing event of its own", async () => {

@@ -124,7 +124,9 @@ async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch)
         return SimpleNamespace(auto_paging_iter=events)
 
     monkeypatch.setattr(stripe.Subscription, "list_async", AsyncMock(return_value=page(old, spark)))
-    monkeypatch.setattr(stripe.Invoice, "list_async", AsyncMock(return_value=page(invoice)))
+    old_paid = invoice | {"id": "in_older", "status_transitions": {"paid_at": _at("2026-01-15")}}
+    zero_paid = invoice | {"id": "in_trial", "status_transitions": {"paid_at": _at("2026-01-01")}, "amount_paid": 0}
+    monkeypatch.setattr(stripe.Invoice, "list_async", AsyncMock(return_value=page(zero_paid, old_paid, invoice)))
     monkeypatch.setattr(
         stripe.Refund, "list_async", AsyncMock(return_value=page(refund, refund | {"status": "failed"}))
     )
@@ -132,6 +134,7 @@ async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch)
     facts = await sm.stripe_facts(NOW)
     assert [(s["user_id"], s["monthly_usd"]) for s in facts.subscriptions] == [("user_a", 20)]
     assert facts.invoices == [{"user_id": "user_a", "paid_at": _at("2026-11-30"), "amount_usd": 20}]
+    assert facts.first_payments == ({"user_id": "user_a", "paid_at": _at("2026-01-15")},)
     assert facts.refunds == [{"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 5}]
 
 

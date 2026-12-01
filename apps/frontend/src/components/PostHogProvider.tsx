@@ -13,6 +13,7 @@ import {
   recordSparkFirstTouch,
   register,
   reset,
+  watchCaptureConsent,
   withoutChatQuery,
 } from "@/lib/analytics";
 
@@ -144,34 +145,38 @@ function PostHogInit() {
     // init(): register() no-ops until the SDK has loaded.
     register({ environment: currentEnvironment() });
   }, []);
+  useEffect(() => {
+    const key = currentKey();
+    if (key) return watchCaptureConsent(key);
+  }, []);
   return null;
 }
 
 function PostHogIdentify() {
-  const { isSignedIn, userId } = useAuth();
+  const { isLoaded, isSignedIn, userId } = useAuth();
   const { user } = useUser();
   const pathname = usePathname();
   const identifiedRef = useRef<string | null>(null);
   const trackedPathRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!currentKey()) return;
+    if (!currentKey() || !isLoaded) return;
 
-    if (!isSignedIn && identifiedRef.current) {
+    if (identifiedRef.current && (!isSignedIn || identifiedRef.current !== userId)) {
       reset();
       identifiedRef.current = null;
       // reset() clears super properties.
       register({ environment: currentEnvironment() });
     }
     if (trackedPathRef.current !== window.location.pathname) {
-      if (!identifiedRef.current) recordSparkFirstTouch();
+      if (!isSignedIn) recordSparkFirstTouch();
       trackedPathRef.current = window.location.pathname;
     }
     if (isSignedIn && userId && identifiedRef.current !== userId) {
       identify(userId, { email: user?.primaryEmailAddress?.emailAddress });
       identifiedRef.current = userId;
     }
-  }, [isSignedIn, userId, user, pathname]);
+  }, [isLoaded, isSignedIn, userId, user, pathname]);
 
   return null;
 }

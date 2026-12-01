@@ -78,7 +78,7 @@ def install(
 
 def _rows(**over):
     names = (
-        "doers_weekly doers_7d installs success_provider problems downloads"
+        "doers_weekly doers_7d installs success_provider problems"
         " voice_monthly subs setup_steps tasks_unfinished signals trials invites"
     )
     return {**{k: [] for k in names.split()}, **over}
@@ -165,25 +165,60 @@ def test_historical_test_account_rows_excluded_without_passing_raw_user_ids_to_p
 async def test_compute_team_uses_separate_endpoints_and_cache(monkeypatch):
     monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
 
-    async def fake(stem, sql, **_):
-        if stem == "spark_prod_downloads_team":
-            return _ok([["hero", 7]])
-        return _ok([])
-
-    with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)) as endpoint:
+    with patch("core.services.posthog_admin.endpoint", AsyncMock(return_value=_ok([]))) as endpoint:
         team, _, _ = await sm.compute(include_team=True)
-        assert team["downloads"] == [{"key": "hero", "count": 7}]
+        assert "downloads" not in team
         assert {c.args[0] for c in endpoint.await_args_list} == {f"spark_prod_{n}_team" for n in sm.build_queries()}
 
         endpoint.reset_mock()
         default, _, _ = await sm.compute()
-        assert default["downloads"] == []
+        assert "downloads" not in default
         assert {c.args[0] for c in endpoint.await_args_list} == {f"spark_prod_{n}" for n in sm.build_queries()}
 
         endpoint.reset_mock()
         assert (await sm.compute(include_team=True))[0] == team
         assert (await sm.compute())[0] == default
         endpoint.assert_not_awaited()
+
+
+async def test_growth_keeps_authoritative_stages_when_other_sources_are_capped_or_out_of_window(monkeypatch):
+    iid = "ba81e000-370c-412c-8442-aaaabbbbcccc"
+    launch = NOW - timedelta(days=3)
+    trial = NOW - timedelta(days=2)
+    paid = NOW - timedelta(days=1)
+    monkeypatch.setattr(
+        sm.spark_accounts,
+        "account_rows",
+        AsyncMock(
+            return_value=[{"user_id": "user_a", "os_install_ids": {iid}, "os_trial_started_at": int(trial.timestamp())}]
+        ),
+    )
+    money = sm.spark_money
+    monkeypatch.setattr(
+        money,
+        "stripe_facts",
+        AsyncMock(
+            return_value=money.StripeFacts([], [], [], ({"user_id": "user_a", "paid_at": int(paid.timestamp())},))
+        ),
+    )
+    monkeypatch.setitem(sm.spark_growth.ROW_CAP, "growth_voice", 1)
+
+    async def fake(stem, sql, **kwargs):
+        if stem.endswith("_growth_installs"):
+            return {**_ok([[iid, launch.isoformat(), None, None, None, "", "", "", ""]]), "as_of": NOW.isoformat()}
+        if stem.endswith("_growth_web"):
+            return {**_ok([]), "as_of": (NOW + timedelta(days=2)).isoformat()}
+        if stem.endswith("_growth_voice"):
+            return {**_ok([["user_a", paid.isoformat()]]), "as_of": NOW.isoformat()}
+        return _ok([])
+
+    with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)):
+        data, state, errors = await sm._refresh_payload(False, 90, NOW, sm.time.monotonic() + sm.BUDGET_S)
+
+    assert state == "partial"
+    assert [step["n"] for step in data["growth"]["steps"]] == [None, None, 1, 1, 0, None, 1, 1]
+    assert {"domain": "posthog:growth_voice", "reason": "growth row limit reached"} in errors
+    assert {"domain": "posthog:growth_web", "reason": "window coverage unavailable"} in errors
 
 
 def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account():
@@ -196,10 +231,10 @@ def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account(
     assert "if(" + f + ", 1, 0) as has_account" in qs["installs"]  # "signed in" = the person owns an account
     assert "countIf(e.event = 'signin_completed'" not in qs["installs"]
     for name, q in qs.items():
-        if name not in ("installs", "downloads", "conversations", "voice_cost", "growth_web", "growth_installs"):
+        if name not in ("installs", "conversations", "voice_cost", *sm.spark_growth.ROW_CAP):
             assert f in q, name  # usage: signed-in people only
     assert "startsWith(distinct_id, 'user_')" in qs["voice_cost"]
-    assert f not in qs["downloads"] and sm._release_install() not in qs["downloads"]
+    assert "downloads" not in qs
 
 
 def test_queries_define_human_task_and_bound_scans():
@@ -291,14 +326,13 @@ def test_success_problems_and_brain_unavailable():
                 ["problem_raised", "brain.unavailable", 3, 2],
                 ["problem_raised", "crash", 1, 1],
             ],
-            downloads=[["hero", 7]],
         ),
         NOW,
     )
     assert d["success"]["by_provider"] == [{"key": "claude", "success": {"k": 4, "n": 8}}]
     assert d["success"]["failed_reasons"] == [{"key": "auth", "count": 5}]
     assert [k["key"] for k in d["success"]["problem_kinds"]] == ["brain.unavailable", "crash"]
-    assert d["brain_unavailable_installs_24h"] == 2 and d["downloads"] == [{"key": "hero", "count": 7}]
+    assert d["brain_unavailable_installs_24h"] == 2
 
 
 @pytest.mark.asyncio
@@ -324,7 +358,7 @@ async def test_failed_query_degrades_only_its_sections_and_is_cached_briefly():
     async def fake(stem, q, **_):
         return (
             {"columns": [], "results": [], "stubbed": False, "error": "timeout"}
-            if stem.endswith("_downloads")
+            if stem.endswith("_invites")
             else _ok([])
         )
 
@@ -333,8 +367,8 @@ async def test_failed_query_degrades_only_its_sections_and_is_cached_briefly():
         data, state, errors = await sm.compute()
         calls = mock.await_count
         await sm.compute()
-    assert state == "partial" and errors == [{"domain": "posthog:downloads", "reason": "timeout"}]
-    assert data["unavailable"] == ["downloads"] and data["wad"]["last7"] == 0  # other sections still there
+    assert state == "partial" and errors == [{"domain": "posthog:invites", "reason": "timeout"}]
+    assert data["unavailable"] == ["invites"] and data["wad"]["last7"] == 0  # other sections still there
     assert mock.await_count == calls  # failure served from the 60s cache
     assert sm._cache[(False, 7)][0] - __import__("time").monotonic() <= sm.FAIL_TTL_S
 

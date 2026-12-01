@@ -66,9 +66,9 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "success_provider": ("success",),
     "problems": ("success", "brain_unavailable_installs_24h"),
     "quality": ("quality",),
-    "downloads": ("downloads",),
     "growth_web": (),  # Growth reports availability per step.
     "growth_installs": (),
+    "growth_voice": (),
     "voice_monthly": ("money",),
     "voice_cost": (),  # Money exposes availability for each source separately.
     "subs": ("money",),
@@ -151,7 +151,7 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
     after = "e.timestamp >= l.launch"
     e_day = "toDate(toTimeZone(e.timestamp, 'UTC'))"
     return {
-        **spark_growth.queries(w, environment, _release_install()),
+        **spark_growth.queries(w, _release_install()),
         # Doers, weekly: persons with a human task on >= 2 distinct UTC days in the UTC week.
         "doers_weekly": f"""
             select wk, count() from (
@@ -227,11 +227,6 @@ def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | 
               count(), uniqIf(toString(properties.install_id), timestamp >= now() - interval 24 hour)
             from events where event in ('task_failed', 'problem_raised') and {wa} and timestamp >= now() - interval 7 day
             group by event, k order by count() desc limit 200""",
-        # Last 30d: spark_download_clicked (anonymous web traffic, never a funnel step) by source / placement.
-        "downloads": f"""
-            select coalesce(nullIf(toString(properties.source), ''), nullIf(toString(properties.placement), ''), 'unknown') as k, count()
-            from events where event = 'spark_download_clicked' and {w} and timestamp >= now() - interval 30 day
-            group by k order by count() desc limit 20""",
         # The app event bridge release-gates typed starts. Server voice ends have an optional app_version and
         # are emitted once per session. A signed_out close is personless because the account is being deleted.
         # The 400d scan supports first-conversation metrics while it covers the full history of these events.
@@ -850,7 +845,6 @@ def derive(
             for s, k in zip(("first launch", *STEPS), funnel)
         ],
         "truncated": len(rows["installs"]) >= INSTALL_CAP,
-        "downloads": [{"key": str(k), "count": int(n)} for k, n in rows["downloads"]],
         "channels": [
             {"channel": c, "activated_24h": kn(k, n)} for c, (k, n) in sorted(channels.items(), key=lambda x: -x[1][1])
         ],
@@ -1053,7 +1047,12 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
                 not hashes or sha256(uid.encode()).hexdigest() not in hashes
             )
 
-        stripe = spark_money.StripeFacts(*([row for row in facts if external(row)] for facts in stripe))
+        stripe = spark_money.StripeFacts(
+            [row for row in stripe.subscriptions if external(row)],
+            [row for row in stripe.invoices if external(row)],
+            [row for row in stripe.refunds if external(row)],
+            tuple(row for row in stripe.first_payments if external(row)),
+        )
 
     failures = {n: r["error"] or "not configured" for n, r in results.items() if r["error"] or r["stubbed"]}
     errors = [{"domain": f"posthog:{n}", "reason": reason} for n, reason in failures.items()]
@@ -1081,16 +1080,25 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
     # A cached batch without a valid refresh time can only use its original request cutoff.
     snapshot = min(reported_at or posthog.fetched_at, posthog.fetched_at, now)
     data = derive(rows, now, accounts=accounts, days=days, activity_as_of=snapshot)
-    growth_cutoff = min(
-        now,
-        posthog.fetched_at,
-        *(_computed_at(results[name]) or posthog.fetched_at for name in spark_growth.ROW_CAP if name not in failures),
-    )
+    growth_times = {name: _computed_at(results[name]) for name in spark_growth.ROW_CAP if name not in failures}
+    growth_cutoff = min(now, posthog.fetched_at, *(at for at in growth_times.values() if at is not None))
+
+    def growth_rows(name):
+        at = growth_times.get(name)
+        if at is not None and spark_growth.covers(at, growth_cutoff, days):
+            return rows[name]
+        if at is not None:
+            errors.append({"domain": f"posthog:{name}", "reason": "window coverage unavailable"})
+        return None
+
     data["growth"] = spark_growth.derive(
-        rows["growth_web"] if "growth_web" not in failures else None,
-        rows["growth_installs"] if "growth_installs" not in failures else None,
+        growth_rows("growth_web"),
+        growth_rows("growth_installs"),
         growth_cutoff,
         days,
+        accounts=account_batch.rows,
+        payments=stripe.first_payments if stripe is not None else None,
+        voice=growth_rows("growth_voice"),
     )
     voice_rows = rows.get("voice_cost") if "voice_cost" not in failures else None
     try:

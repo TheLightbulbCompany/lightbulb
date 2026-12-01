@@ -1139,7 +1139,7 @@ async def test_authoritative_company_account_excludes_voice_and_install_history_
 
     async def query(stem, sql, **_kwargs):
         if not stem.removesuffix("_team").endswith("_conversations"):
-            return _ok([])
+            return {**_ok([]), "as_of": NOW.isoformat()}
         direct = re.search(r"distinct_id not in \(([^)]+)\)", sql)
         aliases = re.search(
             r"person_id not in \(select person_id from person_distinct_ids where distinct_id in \(([^)]+)\)", sql
@@ -1195,7 +1195,7 @@ async def test_refresh_rechecks_exclusions_before_reusing_still_fresh_posthog_ro
     async def posthog(*_args, **_kwargs):
         nonlocal tick
         tick += 0.01
-        return _ok([])
+        return {**_ok([]), "as_of": NOW.isoformat()}
 
     endpoint = AsyncMock(side_effect=posthog)
     monkeypatch.setattr(sm.spark_accounts, "account_rows", accounts)
@@ -1256,3 +1256,51 @@ def test_quality_groups_at_the_selected_range_without_summing_distinct_people():
         "crashes": [{"version": "1.2.3", "platform": "windows", "people": 2, "reports": 5}],
         "versions": [{"version": "1.2.3", "platform": "windows", "people": 6}],
     }
+
+
+async def test_growth_hides_account_counts_when_cached_scan_precedes_new_posthog_snapshot(monkeypatch):
+    class Clock(datetime):
+        current = NOW
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(sm, "datetime", Clock)
+    iid = "ba81e000-370c-412c-8442-aaaabbbbcccc"
+    launch = NOW - timedelta(days=2)
+    milestone = NOW - timedelta(days=1)
+    scan = AsyncMock(
+        return_value=[{"user_id": "user_a", "os_install_ids": {iid}, "os_trial_started_at": int(milestone.timestamp())}]
+    )
+    monkeypatch.setattr(sm.spark_accounts, "account_rows", scan)
+
+    async def stripe(now):
+        return sm.spark_money.StripeFacts(
+            [], [], [], ({"user_id": "user_a", "paid_at": int(milestone.timestamp())},), as_of=now
+        )
+
+    monkeypatch.setattr(sm.spark_money, "stripe_facts", stripe)
+    monkeypatch.setattr(sm.spark_money, "openai_costs", AsyncMock(return_value=None))
+
+    async def endpoint(stem, sql, **kwargs):
+        rows = {
+            "growth_installs": [[iid, launch.isoformat(), None, None, None, "user_a"]],
+            "growth_voice": [["user_a", milestone.isoformat()]],
+        }.get(stem.split("_", 2)[-1], [])
+        return {**_ok(rows), "as_of": Clock.current.isoformat()}
+
+    with patch("core.services.posthog_admin.endpoint", endpoint):
+        fresh, _, _ = await sm.compute()
+        assert [step["n"] for step in fresh["growth"]["steps"]] == [0, 0, 1, 1, 0, 1, 1, 1]
+        assert fresh["growth"]["channels"] == [{"channel": "unknown", "installs": 1}]
+        Clock.current += timedelta(minutes=1)
+        sm._posthog_cache.clear()  # Refresh PostHog independently of the still-valid account cache.
+        stale, state, errors = await sm.compute(days=30)
+
+    scan.assert_awaited_once()
+    assert stale["growth"]["through"] == Clock.current.isoformat()
+    assert [step["n"] for step in stale["growth"]["steps"]] == [0, 0, 1, None, 0, None, None, None]
+    assert stale["growth"]["channels"] is None
+    assert state == "partial"
+    assert {"domain": "dynamodb:growth_accounts", "reason": "window coverage unavailable"} in errors

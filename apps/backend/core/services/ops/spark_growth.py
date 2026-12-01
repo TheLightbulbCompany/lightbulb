@@ -74,6 +74,9 @@ def queries(where: str, release: str) -> dict[str, str]:
     # Person touch is looked up by the Clerk ID from DynamoDB. Campaigns and referrals use
     # event timestamps because mutable person state cannot establish what was known at launch.
     campaign = "JSONExtractString(toString(properties.$set_once), 'spark_channel')"
+    # The legacy person property has no date. Require the same source on an actual landing event.
+    legacy_utm = "toString(properties.$initial_utm_source)"
+    landing_utm = "toString(properties.utm_source)"
     channels = f"""
         select distinct_id as identity, 'touch' as kind, null as at, p.touch as value
         from person_distinct_ids as d
@@ -82,6 +85,23 @@ def queries(where: str, release: str) -> dict[str, str]:
           from persons where notEmpty(toString(properties.spark_first_touch))
         ) as p on d.person_id = p.id
         where startsWith(distinct_id, 'user_')
+        union all
+        select d.distinct_id as identity, 'legacy_touch' as kind, l.landed_at as at, l.source as value
+        from person_distinct_ids as d
+        inner join (
+          select id, {legacy_utm} as initial_source
+          from persons where notEmpty({legacy_utm})
+        ) as p on d.person_id = p.id
+        inner join (
+          select person_id, {landing_utm} as source, min(timestamp) as landed_at
+          from events where {where}
+            and event = '$pageview' and properties.environment = 'prod'
+            and properties.$host in ('thelightbulb.company', 'www.thelightbulb.company')
+            and properties.$pathname in ('/', '/os', '/os/')
+            and notEmpty({landing_utm}) and timestamp <= now()
+          group by person_id, source
+        ) as l on d.person_id = l.person_id and p.initial_source = l.source
+        where startsWith(d.distinct_id, 'user_')
         union all
         select distinct_id as identity, if(event = 'channel_applied', 'campaign', 'referral') as kind,
                min(timestamp) as at, argMin(attribution_events.channel_value, timestamp) as value
@@ -126,6 +146,9 @@ def _channel(account_sources, answers, launch: datetime, cutoff: datetime) -> st
     for kind, stamp, value in account_sources:
         if kind == "touch":
             sources[kind] = _touch_source(value, launch)
+        elif kind == "legacy_touch":
+            if (at := _parse_ts(stamp)) and at < launch:
+                sources[kind] = value
         elif (at := _parse_ts(stamp)) and at <= launch:
             sources[kind] = value
     first_answer = min(
@@ -133,7 +156,14 @@ def _channel(account_sources, answers, launch: datetime, cutoff: datetime) -> st
         default=(None, None),
     )[1]
     answer = first_answer if first_answer not in ("skipped", "not answered") else None
-    return sources.get("referral") or sources.get("campaign") or sources.get("touch") or answer or "unknown"
+    return (
+        sources.get("referral")
+        or sources.get("campaign")
+        or sources.get("touch")
+        or sources.get("legacy_touch")
+        or answer
+        or "unknown"
+    )
 
 
 def _install_accounts(accounts: list[dict] | None) -> dict:

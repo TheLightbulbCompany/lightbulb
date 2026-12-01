@@ -873,6 +873,7 @@ type _Payload = tuple[dict | None, str, list[dict]]
 
 class _AccountBatch(NamedTuple):
     expires: float
+    scan_started_at: datetime
     rows: list[dict] | None
     excluded_ids: frozenset[str]
     error: str | None
@@ -970,6 +971,8 @@ async def _account_results(deadline: float) -> _AccountBatch:
 
 async def _refresh_accounts(deadline: float) -> _AccountBatch:
     global _account_cache
+    # A paginated scan can read its earliest rows before it finishes.
+    scan_started_at = datetime.now(timezone.utc)
     rows, excluded_ids, error = None, frozenset(), None
     left = deadline - time.monotonic()
     if left <= 0:
@@ -984,7 +987,7 @@ async def _refresh_accounts(deadline: float) -> _AccountBatch:
         except Exception:  # noqa: BLE001
             error = "read failed"
     expires = time.monotonic() + (FAIL_TTL_S if error else OK_TTL_S)
-    _account_cache = _AccountBatch(expires, rows, excluded_ids, error)
+    _account_cache = _AccountBatch(expires, scan_started_at, rows, excluded_ids, error)
     return _account_cache
 
 
@@ -1108,12 +1111,17 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
         else:
             payments = stripe.first_payments
 
+    growth_accounts = account_batch.rows
+    if growth_accounts is not None and account_batch.scan_started_at < growth_cutoff:
+        errors.append({"domain": "dynamodb:growth_accounts", "reason": "window coverage unavailable"})
+        growth_accounts = None
+
     data["growth"] = spark_growth.derive(
         growth_rows("growth_web"),
         growth_rows("growth_installs"),
         growth_cutoff,
         days,
-        accounts=account_batch.rows,
+        accounts=growth_accounts,
         payments=payments,
         attribution=growth_rows("growth_channels"),
         voice=growth_rows("growth_voice"),

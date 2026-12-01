@@ -30,7 +30,8 @@ export function Growth({ data, days }: { data?: GrowthData; days: number }) {
             <p className="mt-3 text-xs text-muted-foreground">
               Web counts cover Home and /os. Download clicks cannot be reliably linked to installs.
               Each released install counts separately. Overlap measures shared reach regardless of step order.
-              Sign-in uses current account links. Voice sessions, trial starts, and first paid Spark invoices
+              Sign-in uses account links from a scan started at or after the reporting cutoff.
+              Voice sessions, trial starts, and first paid Spark invoices
               count toward linked installs launched by the time of the event.
             </p>
           </>
@@ -44,7 +45,8 @@ export function Growth({ data, days }: { data?: GrowthData; days: number }) {
             <Table head={["Channel", "Installs"]} rows={data.channels.map(({ channel, installs }) => [channel, installs])} />
             <p className="mt-3 text-xs text-muted-foreground">
               Uses timestamped campaign, referral, and web first-touch data through the install’s first launch.
-              If those sources are missing, uses the install’s onboarding answer recorded by the reporting cutoff.
+              Historical UTM attribution requires a matching production landing before launch.
+              When no source qualifies, the channel uses the onboarding answer by the reporting cutoff or shows unknown.
             </p>
           </>
         ) : (

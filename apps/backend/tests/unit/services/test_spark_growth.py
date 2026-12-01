@@ -76,3 +76,28 @@ def test_source_coverage_has_an_independent_lower_edge():
     assert spark_growth.covers(newer, CUTOFF, 7)
     assert not spark_growth.covers(newer, CUTOFF, 90)
     assert not spark_growth.covers(CUTOFF - timedelta(seconds=1), CUTOFF, 7)
+
+
+def test_historical_utm_requires_a_preceding_landing_and_respects_timestamped_first_touch():
+    installs = [
+        [name, LAUNCH, None, None, None, f"user_{name}"]
+        for name in ("preceding", "undated", "same_time", "later", "first_touch")
+    ]
+    preceding = "2026-11-27T08:00:00Z"
+    channels = [
+        ["user_preceding", "legacy_touch", preceding, "historical"],
+        ["user_undated", "legacy_touch", None, "unverified"],
+        ["user_same_time", "legacy_touch", LAUNCH, "unverified"],
+        ["user_later", "legacy_touch", LATER, "unverified"],
+        ["user_first_touch", "legacy_touch", preceding, "historical"],
+        ["user_first_touch", "touch", None, '{"at":"2026-11-27T08:00:00Z","utm_source":"first touch"}'],
+        ["preceding", "heard", LATER, "survey"],
+    ]
+
+    result = spark_growth.derive(None, installs, CUTOFF, 7, accounts=[], attribution=channels)
+
+    assert {row["channel"]: row["installs"] for row in result["channels"]} == {
+        "historical": 1,
+        "first touch": 1,
+        "unknown": 3,
+    }

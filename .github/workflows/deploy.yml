@@ -73,3 +73,9 @@ jobs:
         working-directory: apps/infra
       - run: npx cdk deploy 'prod/*' --require-approval never --concurrency 4 --no-notices
         working-directory: apps/infra
+        env:
+          # Set READY to 1 after provisioning lightbulb/prod/openai_admin_key in Secrets Manager.
+          # Use the verified Spark live project ID and a JSON array of exact Costs API line item names.
+          OPENAI_LIVE_PROJECT_ID: ${{ vars.OPENAI_LIVE_PROJECT_ID }}
+          OPENAI_LIVE_VOICE_LINE_ITEMS: ${{ vars.OPENAI_LIVE_VOICE_LINE_ITEMS }}
+          OPENAI_ADMIN_KEY_READY: ${{ vars.OPENAI_ADMIN_KEY_READY }}

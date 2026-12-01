@@ -321,6 +321,27 @@ export class ServiceStack extends cdk.Stack {
       secret("RELAY_SECRET", "ImportRelaySecret", props.secretNames.relaySecret),
     ]);
 
+    const openaiLiveProjectId = process.env.OPENAI_LIVE_PROJECT_ID?.trim();
+    const openaiLiveVoiceLineItems = process.env.OPENAI_LIVE_VOICE_LINE_ITEMS?.trim();
+    // ECS fails to start if an injected secret is missing. Enable only after the owner provisions it.
+    if (
+      env === "prod" && process.env.OPENAI_ADMIN_KEY_READY === "1"
+      && openaiLiveProjectId && openaiLiveVoiceLineItems
+    ) {
+      const lineItems: unknown = JSON.parse(openaiLiveVoiceLineItems);
+      if (
+        !Array.isArray(lineItems) || lineItems.length === 0
+        || !lineItems.every((name) => typeof name === "string" && name.trim())
+      ) {
+        throw new Error("OPENAI_LIVE_VOICE_LINE_ITEMS must be a non-empty JSON array of line item names");
+      }
+
+      backendContainerEnvironment.OPENAI_LIVE_PROJECT_ID = openaiLiveProjectId;
+      backendContainerEnvironment.OPENAI_LIVE_VOICE_LINE_ITEMS = openaiLiveVoiceLineItems;
+      const [name, adminKey] = secret("OPENAI_ADMIN_KEY", "ImportOpenaiAdminKey", "lightbulb/prod/openai_admin_key");
+      backendContainerSecrets[name] = adminKey;
+    }
+
     const taskDef = new ecs.FargateTaskDefinition(this, "TaskDef", {
       family: `lightbulb-${env}-backend`,
       runtimePlatform: backendRuntimePlatform,

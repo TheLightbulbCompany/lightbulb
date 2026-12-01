@@ -227,3 +227,14 @@ async def test_voice_scan_paginates_and_rejects_unbounded_shared_table():
     table = Table()
     assert await spark_checks.read_voice_session_rows(START, END, table=table) is None
     assert table.calls == 5
+
+
+@pytest.mark.asyncio
+async def test_voice_history_treats_no_pre_reset_events_as_zero(monkeypatch):
+    async def query(sql):
+        assert "sumIf" in sql
+        assert str(int(datetime(2026, 11, 30, tzinfo=UTC).timestamp())) in sql
+        return [["user_new", 2000, None], ["user_old", 1300, 800]]
+
+    monkeypatch.setattr(spark_checks.posthog_admin, "hogql", query)
+    assert await spark_checks._voice_history() == {"user_new": (2000, 0), "user_old": (1300, 800)}

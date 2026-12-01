@@ -291,7 +291,7 @@ async def _voice_cost_events(start, end, observed_through):
 async def _voice_history():
     rows = await posthog_admin.hogql(f"""
         select distinct_id, sum(toInt(properties.seconds)),
-          sumIf(toInt(properties.seconds), timestamp < toDateTime({_RESET_COVERAGE_CUTOFF}, 'UTC'))
+          sumIf(toInt(properties.seconds), toUnixTimestamp(timestamp) < {_RESET_COVERAGE_CUTOFF})
         from events
         where {_PROD} and {_CLERK} and event = 'voice_session_ended'
         group by distinct_id
@@ -299,7 +299,7 @@ async def _voice_history():
         """)
     if rows is None or len(rows) >= _ROW_CAP:
         return None
-    return {uid: (int(lifetime), int(before_reset)) for uid, lifetime, before_reset in rows}
+    return {uid: (int(lifetime), int(before_reset or 0)) for uid, lifetime, before_reset in rows}
 
 
 async def _account_history(account_rows):

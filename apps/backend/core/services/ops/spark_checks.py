@@ -1,0 +1,313 @@
+"""Nightly reconciliation of production Spark sources. Results contain aggregates only."""
+
+import asyncio
+import logging
+import math
+from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
+from hashlib import sha256
+from uuid import uuid5
+
+from core.observability.spark_events import NS
+from core.services import posthog_admin
+from core.services.ops import spark_accounts, spark_money
+from core.services.ops.growth import _hogql_filter
+
+logger = logging.getLogger(__name__)
+
+_PAYING = "Paying people"
+_REVENUE = "Revenue yesterday"
+_COST = "Voice cost yesterday"
+_SECONDS = "Voice seconds"
+_ACCOUNTS = "Outside accounts"
+_DEV = "Dev leak"
+
+# Production trial resets on 2026-11-30 cleared the counters while retaining PostHog history.
+_RESET_SECONDS = {
+    "1e45f1dd4bc143c5727f5f23024d1b01962c37107f833d3cc6d2f834eba25e3c": 1318,
+    "991ff3f1eb2844594f49e59f68c250296be654b84c32293c650c0641f85ad40d": 800,
+}
+
+_SPARK = "toString(properties.product) = 'spark'"
+_PROD = f"{_SPARK} and {_hogql_filter('prod')}"
+_CLERK = "startsWith(distinct_id, 'user_')"
+# Fail closed above this limit, before PostHog's page of identities could become a false total.
+_ROW_CAP = 10000
+
+
+def _result(name, ours, theirs, detail="", *, tolerance=0):
+    diff = round(ours - theirs, 8) if ours is not None and theirs is not None else None
+    return {
+        "name": name,
+        "ours": ours,
+        "theirs": theirs,
+        "diff": diff,
+        "ok": None if diff is None else abs(diff) <= tolerance,
+        "detail": detail,
+    }
+
+
+def paying_people(accounts, stripe):
+    ours = sum(account["paying"] for account in accounts) if accounts is not None else None
+    theirs = (
+        len({row["user_id"] for row in stripe.subscriptions if row["status"] in spark_money.LIVE})
+        if stripe is not None
+        else None
+    )
+    detail = _unavailable(("DynamoDB", accounts), ("Stripe", stripe))
+    return _result(_PAYING, ours, theirs, detail or "DynamoDB vs Stripe live subscribers, including team.")
+
+
+def revenue(stripe, posthog, start, end):
+    def cents(rows, field):
+        return sum(round(Decimal(str(row["amount_usd"])) * 100) for row in rows if start <= row[field] < end)
+
+    theirs = (cents(stripe.invoices, "paid_at") - cents(stripe.refunds, "at")) / 100 if stripe is not None else None
+    detail = _unavailable(("Stripe", stripe), ("PostHog revenue", posthog))
+    return _result(_REVENUE, posthog, theirs, detail or "PostHog vs Stripe paid invoices less refunds, USD.")
+
+
+def voice_cost(posthog, openai):
+    detail = _unavailable(("OpenAI Costs API bucket", openai), ("PostHog voice cost", posthog))
+    ours, incomplete = posthog if posthog is not None else (None, 0)
+    if incomplete:
+        detail = f"{detail}. " if detail else ""
+        detail += f"{incomplete} voice closes lack usage-based pricing."
+        ours = None
+    return _result(
+        _COST,
+        ours,
+        openai,
+        detail or "Usage-priced PostHog voice closes vs OpenAI live voice charges, USD.",
+        tolerance=round(abs(openai) * 0.05, 8) if openai is not None else 0,
+    )
+
+
+def voice_seconds(accounts, posthog):
+    ours = sum(account["voice_s"] for account in accounts) if accounts is not None else None
+    detail = _unavailable(("DynamoDB", accounts), ("PostHog voice seconds", posthog))
+    if detail:
+        return _result(_SECONDS, ours, None, detail)
+
+    comparable = {account["user_id"]: posthog.get(account["user_id"], 0) for account in accounts}
+    resets = {uid: _RESET_SECONDS.get(sha256(uid.encode()).hexdigest(), 0) for uid in comparable}
+    if any(comparable[uid] < seconds for uid, seconds in resets.items()):
+        return _result(_SECONDS, ours, None, "PostHog voice history does not cover a recorded trial reset.")
+    adjustment = sum(resets.values())
+    theirs = sum(comparable.values()) - adjustment
+    return _result(
+        _SECONDS,
+        ours,
+        theirs,
+        f"DynamoDB vs PostHog for current Spark accounts, including team. Removed {adjustment:,} reset seconds from PostHog.",
+    )
+
+
+def outside_accounts(accounts, history):
+    ours = len(accounts) if accounts is not None else None
+    detail = _unavailable(("DynamoDB", accounts), ("PostHog account history", history))
+    if detail:
+        return _result(_ACCOUNTS, ours, None, detail)
+
+    first_seen, created_by_user, deleted_by_uuid = history
+    if first_seen is None and accounts:
+        return _result(_ACCOUNTS, ours, None, "PostHog has no observed account creation baseline.")
+
+    # Person deletion generally also purges the creation event. Match the personless tombstone only against retained
+    # creations, so a purged creation is not subtracted twice.
+    users = {
+        uid
+        for uid, created in created_by_user.items()
+        if deleted_by_uuid.get(str(uuid5(NS, f"account_deleted:{uid}")), -1) < created
+    }
+    legacy = {
+        account["user_id"]
+        for account in accounts
+        if account["user_id"] not in users and account["created"] < first_seen
+    }
+    return _result(
+        _ACCOUNTS,
+        ours,
+        len(users | legacy),
+        f"DynamoDB vs PostHog current outside accounts. Included {len(legacy):,} accounts predating observed creation events.",
+    )
+
+
+def dev_events(counts):
+    if counts is None:
+        return _result(_DEV, None, 0, "PostHog environment counts unavailable")
+    tagged, missing = counts
+    return _result(
+        _DEV,
+        tagged + missing,
+        0,
+        f"Shared PostHog project contains {tagged:,} Spark events tagged outside prod and {missing:,} with no environment.",
+    )
+
+
+def _unavailable(*sources):
+    return ", ".join(f"{name} unavailable" for name, value in sources if value is None)
+
+
+def _single_row(rows):
+    if rows is None or len(rows) != 1:
+        raise ValueError("missing PostHog aggregate")
+    return rows[0]
+
+
+def _window(start, end):
+    return f"timestamp >= toDateTime({start}, 'UTC') and timestamp < toDateTime({end}, 'UTC')"
+
+
+async def _revenue_events(start, end):
+    payment_amount = "toFloatOrNull(toString(properties.amount_usd))"
+    cents, incomplete = _single_row(
+        await posthog_admin.hogql(f"""
+        select
+          sum(if(event = 'payment_succeeded', 1, -1) * round({payment_amount} * 100)),
+          countIf({payment_amount} is null)
+        from events
+        where {_PROD} and {_window(start, end)}
+          and event in ('payment_succeeded', 'refund_issued')
+        """)
+    )
+    return float(cents or 0) / 100 if not incomplete else None
+
+
+async def _voice_cost_events(start, end):
+    amount = "toFloatOrNull(toString(properties.cost_usd))"
+    usage = f"coalesce(toString(properties.priced), '') = 'usage' and {amount} is not null"
+    cost, incomplete = _single_row(
+        await posthog_admin.hogql(f"""
+        select sumIf({amount}, {usage}) as usage_cost,
+          count() - countIf({usage}) as usage_count_missing
+        from events
+        where {_PROD} and {_window(start, end)} and event = 'voice_session_ended'
+        """)
+    )
+    return round(float(cost or 0), 8), int(incomplete)
+
+
+async def _voice_history():
+    rows = await posthog_admin.hogql(f"""
+        select distinct_id, sum(toInt(properties.seconds))
+        from events
+        where {_PROD} and {_CLERK} and event = 'voice_session_ended'
+        group by distinct_id
+        limit {_ROW_CAP}
+        """)
+    if rows is None or len(rows) >= _ROW_CAP:
+        return None
+    return {uid: int(seconds) for uid, seconds in rows}
+
+
+async def _account_history(account_rows):
+    rows = await posthog_admin.hogql(f"""
+        select event, if(event = 'account_created', distinct_id, toString(uuid)) as identity,
+          toUnixTimestamp(min(timestamp)), toUnixTimestamp(max(timestamp))
+        from events
+        where {_PROD} and ((event = 'account_created' and {_CLERK}) or event = 'account_deleted')
+        group by event, identity
+        limit {_ROW_CAP}
+        """)
+    if rows is None or len(rows) >= _ROW_CAP:
+        return None
+    emails = {row["user_id"]: row.get("email") or "" for row in account_rows or []}
+    first_seen, created, deleted = None, {}, {}
+    for event, identity, first, last in rows:
+        if event == "account_deleted":
+            deleted[identity] = int(last)
+        else:
+            first_seen = int(first) if first_seen is None else min(first_seen, int(first))
+            if not spark_accounts.is_team(identity, email=emails.get(identity, "")):
+                created[identity] = int(last)
+    return first_seen, created, deleted
+
+
+async def _environment_events(start, end):
+    environment = "coalesce(toString(properties.environment), '')"
+    tagged, missing = _single_row(
+        await posthog_admin.hogql(f"""
+        select countIf({environment} not in ('prod', '')) as explicit_dev,
+          countIf({environment} = '') as missing_environment
+        from events
+        where {_SPARK} and {_window(start, end)}
+        """)
+    )
+    return int(tagged), int(missing)
+
+
+async def _openai_voice_cost(start, end, day):
+    report = await spark_money.openai_costs(start, end)
+    return next((row["usd"] for row in report or [] if row["day"] == day), None)
+
+
+async def _source(name, read):
+    try:
+        async with asyncio.timeout(18):
+            return await read
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Nightly Spark check source %s unavailable: %s", name, type(exc).__name__)
+        return None
+
+
+def _check(name, compare, *args):
+    try:
+        result = compare(*args)
+        if any(not math.isfinite(result[field]) for field in ("ours", "theirs", "diff") if result[field] is not None):
+            raise ValueError("non-finite result")
+        return result
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Nightly Spark check %s could not compare sources: %s", name, type(exc).__name__)
+        return _result(name, None, None, "Source data unavailable for comparison")
+
+
+async def run_checks(now: datetime) -> dict:
+    now = now.astimezone(UTC)
+    end = int(datetime.combine(now.date(), time.min, UTC).timestamp())
+    day = now.date() - timedelta(days=1)
+    start = int(datetime.combine(day, time.min, UTC).timestamp())
+    day = day.isoformat()
+
+    async def read_accounts():
+        rows = await spark_accounts.account_rows(consistent=True)
+        return (
+            rows,
+            spark_accounts.accounts_from_rows(rows, int(now.timestamp()), include_team=True),
+            spark_accounts.accounts_from_rows(rows, int(now.timestamp())),
+        )
+
+    # Keep at most three ad hoc PostHog requests running, as its query API caps concurrent reads.
+    posthog_slots = asyncio.Semaphore(3)
+
+    async def posthog(name, read, *args):
+        async with posthog_slots:
+            return await _source(name, read(*args))
+
+    async def history(account_task):
+        snapshot = await account_task
+        return await posthog("PostHog account history", _account_history, snapshot[0] if snapshot else None)
+
+    async with asyncio.TaskGroup() as tasks:
+        accounts_task = tasks.create_task(_source("DynamoDB", read_accounts()))
+        stripe = tasks.create_task(_source("Stripe", spark_money.stripe_facts(now)))
+        openai = tasks.create_task(_source("OpenAI", _openai_voice_cost(start, end, day)))
+        paid = tasks.create_task(posthog("PostHog revenue", _revenue_events, start, end))
+        cost = tasks.create_task(posthog("PostHog voice cost", _voice_cost_events, start, end))
+        seconds = tasks.create_task(posthog("PostHog voice seconds", _voice_history))
+        accounts = tasks.create_task(history(accounts_task))
+        dev = tasks.create_task(posthog("PostHog environment", _environment_events, start, end))
+
+    _, all_accounts, outside = accounts_task.result() or (None, None, None)
+    return {
+        "day": day,
+        "ran_at": now.isoformat(),
+        "checks": [
+            _check(_PAYING, paying_people, all_accounts, stripe.result()),
+            _check(_REVENUE, revenue, stripe.result(), paid.result(), start, end),
+            _check(_COST, voice_cost, cost.result(), openai.result()),
+            _check(_SECONDS, voice_seconds, all_accounts, seconds.result()),
+            _check(_ACCOUNTS, outside_accounts, outside, accounts.result()),
+            _check(_DEV, dev_events, dev.result()),
+        ],
+    }

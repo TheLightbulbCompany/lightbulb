@@ -38,6 +38,29 @@ async def _fake_post_client(response_or_exc):
     yield client
 
 
+@asynccontextmanager
+async def _existing_client(client):
+    yield client
+
+
+@pytest.mark.asyncio
+async def test_hogql_only_runs_a_live_query_and_rejects_partial_rows(monkeypatch):
+    from core.services import posthog_admin
+
+    _apply_posthog_settings(monkeypatch, host="https://us.posthog.com")
+    response = _make_response(200, {"results": [[1]], "hasMore": True})
+    async with _fake_post_client(response) as client:
+        with patch.object(posthog_admin.httpx, "AsyncClient", return_value=_existing_client(client)):
+            assert await posthog_admin.hogql("select 1") is None
+        client.post.assert_awaited_once_with(
+            "https://us.posthog.com/api/projects/12345/query/",
+            json={"query": {"kind": "HogQLQuery", "query": "select 1"}, "refresh": "force_blocking"},
+        )
+    response.json.return_value["hasMore"] = False
+    with patch.object(posthog_admin.httpx, "AsyncClient", return_value=_fake_post_client(response)):
+        assert await posthog_admin.hogql("select 1") == [[1]]
+
+
 class _Scripted:
     """An httpx.AsyncClient stand-in: answers each request from `script[(method, path after /endpoints/)]` (a list is
     used up in order) and records what was asked."""

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from itertools import zip_longest
 
+import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 
 from core.config import settings
@@ -79,23 +80,40 @@ _DURATION_BUCKETS = {
 }
 
 
+async def _read_timeline_query(sql: str, values: dict[str, str | int]) -> tuple[list[list], str | None]:
+    # PostHog binds `values` as HogQL constants without saving a query or variable.
+    try:
+        rows = await asyncio.wait_for(posthog_admin.hogql(sql, values=values), timeout=12)
+    except (TimeoutError, httpx.TimeoutException):
+        return [], "timeout"
+    except httpx.HTTPStatusError as exc:
+        return [], f"http_{exc.response.status_code}"
+    except httpx.RequestError:
+        return [], "unavailable"
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return [], "invalid_response"
+    if rows is None:
+        if not settings.POSTHOG_PROJECT_API_KEY or not settings.POSTHOG_PROJECT_ID:
+            return [], "unconfigured"
+        return [], "invalid_response"
+    return rows, None
+
+
 async def _timeline_installs(user_id: str, known: list[str]) -> tuple[list[str], str | None]:
-    environment = settings.ENVIRONMENT if settings.ENVIRONMENT in ("dev", "prod") else "local"
-    variable = "spark_timeline_owner"
-    args = f"splitByChar('|', {{variables.{variable}}})"
-    uid = f"{args}[1]"
+    if not re.fullmatch(USER_ID, user_id) or any(not re.fullmatch(INSTALL_ID, install) for install in known):
+        raise ValueError("invalid timeline lookup")
     # Check raw Clerk IDs as well as current aliases. PostHog can reject a competing alias,
     # and the users table can omit a claimant once its install set fills. Check retained
     # claims across environments because they share a PostHog project and alias namespace.
     sql = f"""
         with other_people as (
             select person_id from person_distinct_ids
-            where startsWith(distinct_id, 'user_') and distinct_id != {uid}
+            where startsWith(distinct_id, 'user_') and distinct_id != {{user_id}}
         ), candidates as (
             select distinct_id as install_id from person_distinct_ids
-            where person_id in (select person_id from person_distinct_ids where distinct_id = {uid})
+            where person_id in (select person_id from person_distinct_ids where distinct_id = {{user_id}})
             union all
-            select arrayJoin(splitByChar(',', {args}[2])) as install_id
+            select arrayJoin(splitByChar(',', {{install_ids}})) as install_id
         )
         select distinct install_id from candidates
         where match(install_id, '{INSTALL_ID}')
@@ -106,44 +124,34 @@ async def _timeline_installs(user_id: str, known: list[str]) -> tuple[list[str],
             select claimed from (
                 select if(event = '$create_alias', toString(properties.alias), toString(properties.install_id)) as claimed
                 from events
-                where distinct_id != {uid}
+                where distinct_id != {{user_id}}
                   and (event = '$create_alias' or (properties.product = 'spark' and startsWith(distinct_id, 'user_')))
             ) where claimed in (select install_id from candidates)
           )
         order by install_id limit {MAX_INSTALLS + 1}
     """
+    rows, error = await _read_timeline_query(sql, {"user_id": user_id, "install_ids": ",".join(known)})
+    if error:
+        return [], error
+    if len(rows) > MAX_INSTALLS:
+        return [], "install_ownership_limit"
     try:
-        result = await asyncio.wait_for(
-            posthog_admin.endpoint(
-                f"spark_{environment}_timeline_installs",
-                sql,
-                timeout_s=8,
-                variable=(variable, "|", f"{user_id}|{','.join(known)}"),
-            ),
-            timeout=12,
-        )
-        if result["error"] or result["stubbed"]:
-            return [], result["error"] or "unconfigured"
-        if len(result["results"]) > MAX_INSTALLS:
-            return [], "install_ownership_limit"
-        installs = [install for (install,) in result["results"]]
+        installs = [install for (install,) in rows]
         if any(not re.fullmatch(INSTALL_ID, install) for install in installs):
             return [], "invalid_response"
-        return installs, None
-    except TimeoutError:
-        return [], "timeout"
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError):
         return [], "invalid_response"
+    return installs, None
 
 
 async def _events(user_id: str, before: str | None, install_ids: list[str]) -> tuple[list, str | None]:
-    # Bind identity and cursor through one saved endpoint, without persisting user-specific SQL.
-    if not re.fullmatch(USER_ID, user_id) or (before is not None and not re.fullmatch(CURSOR, before)):
+    if (
+        not re.fullmatch(USER_ID, user_id)
+        or (before is not None and not re.fullmatch(CURSOR, before))
+        or any(not re.fullmatch(INSTALL_ID, install) for install in install_ids)
+    ):
         raise ValueError("invalid timeline lookup")
     at, tie = _cursor(before) or (10**17 - 1, "z")
-    environment = settings.ENVIRONMENT if settings.ENVIRONMENT in ("dev", "prod") else "local"
-    variable = "spark_timeline_cursor"
-    args = f"splitByChar('|', {{variables.{variable}}})"
     epoch = "toUnixTimestamp64Micro(toDateTime64(timestamp, 6))"
     key = "concat('e', toString(uuid))"
     names = ", ".join(f"'{name}'" for name in _LABELS)
@@ -155,28 +163,20 @@ async def _events(user_id: str, before: str | None, install_ids: list[str]) -> t
             toString(properties.seconds_bucket), toString(properties.seconds_total)
         from events
         where {_hogql_filter(settings.ENVIRONMENT)} and properties.product = 'spark'
-          and notEmpty({args}[1]) and event in ({names}) and (
-            distinct_id = {args}[1] or
+          and notEmpty({{user_id}}) and event in ({names}) and (
+            distinct_id = {{user_id}} or
             (event in ('app_first_launch', 'app_opened') and distinct_id = toString(properties.install_id)
-             and has(splitByChar(',', {args}[4]), distinct_id))
-        ) and ({epoch}, {key}) < (toInt64({args}[2]), {args}[3])
+             and has(splitByChar(',', {{install_ids}}), distinct_id))
+        ) and ({epoch}, {key}) < ({{at}}, {{tie}})
         order by at_us desc, event_key desc limit {PAGE + 1}
     """
+    rows, error = await _read_timeline_query(
+        sql, {"user_id": user_id, "install_ids": ",".join(install_ids), "at": at, "tie": tie}
+    )
+    if error:
+        return [], error
     try:
-        result = await asyncio.wait_for(
-            posthog_admin.endpoint(
-                f"spark_{environment}_timeline",
-                sql,
-                timeout_s=8,
-                variable=(variable, "|0|z|", f"{user_id}|{at}|{tie}|{','.join(install_ids)}"),
-            ),
-            timeout=12,
-        )
-        if result["error"] or result["stubbed"]:
-            return [], result["error"] or "unconfigured"
-        return [_event_row(row) for row in result["results"]], None
-    except TimeoutError:
-        return [], "timeout"
+        return [_event_row(row) for row in rows], None
     except (ValueError, TypeError, KeyError):
         return [], "invalid_response"
 

@@ -61,6 +61,24 @@ async def test_hogql_only_runs_a_live_query_and_rejects_partial_rows(monkeypatch
         assert await posthog_admin.hogql("select 1") == [[1]]
 
 
+@pytest.mark.asyncio
+async def test_hogql_binds_constant_values_without_saving_a_query(monkeypatch):
+    from core.services import posthog_admin
+
+    _apply_posthog_settings(monkeypatch)
+    response = _make_response(200, {"results": [[1]]})
+    async with _fake_post_client(response) as client:
+        with patch.object(posthog_admin.httpx, "AsyncClient", return_value=_existing_client(client)):
+            assert await posthog_admin.hogql("select {sample}", values={"sample": 1}) == [[1]]
+        client.post.assert_awaited_once_with(
+            "https://app.posthog.com/api/projects/12345/query/",
+            json={
+                "query": {"kind": "HogQLQuery", "query": "select {sample}", "values": {"sample": 1}},
+                "refresh": "force_blocking",
+            },
+        )
+
+
 class _Scripted:
     """An httpx.AsyncClient stand-in: answers each request from `script[(method, path after /endpoints/)]` (a list is
     used up in order) and records what was asked."""

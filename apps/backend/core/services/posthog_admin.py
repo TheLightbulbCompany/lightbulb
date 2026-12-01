@@ -26,7 +26,13 @@ def _rows(error: str | None = None, *, stubbed: bool = False, **data) -> dict:
     return {"columns": [], "results": [], "as_of": None, **data, "stubbed": stubbed, "error": error}
 
 
-async def endpoint(stem: str, sql: str, *, timeout_s: float = 15.0) -> dict:
+async def endpoint(
+    stem: str,
+    sql: str,
+    *,
+    timeout_s: float = 15.0,
+    variable: tuple[str, str, str] | None = None,
+) -> dict:
     """Rows of one saved PostHog endpoint: ``POST /api/projects/{id}/endpoints/{name}/run/``.
 
     PostHog's guidance (posthog.com/docs/endpoints, read 2026-11-26): code that runs a query repeatedly calls a saved
@@ -40,31 +46,40 @@ async def endpoint(stem: str, sql: str, *, timeout_s: float = 15.0) -> dict:
     it live. Deleting first means a call cut short leaves nothing behind that the next call does not finish. The
     personal key needs ``endpoint:read`` and ``endpoint:write``.
 
+    A live endpoint can bind a String variable (name, safe default, value). Its first publish also needs
+    ``insight_variable:write`` to register the query variable. Parameter values are sent only to /run.
+
     Returns ``{columns, results, as_of, stubbed, error}``; never raises. ``as_of`` is when PostHog computed the rows.
     """
     if not settings.POSTHOG_PROJECT_API_KEY or not settings.POSTHOG_PROJECT_ID:
         return _rows(stubbed=True)
 
     name = f"{stem}_{hashlib.sha1(sql.encode()).hexdigest()[:8]}"
-    base = f"{settings.POSTHOG_HOST}/api/projects/{settings.POSTHOG_PROJECT_ID}/endpoints/"
+    project = f"{settings.POSTHOG_HOST}/api/projects/{settings.POSTHOG_PROJECT_ID}"
+    base = f"{project}/endpoints/"
+    run_body = {"variables": {variable[0]: variable[2]}} if variable else {}
     headers = {"Authorization": f"Bearer {settings.POSTHOG_PROJECT_API_KEY}"}
     try:
         async with httpx.AsyncClient(timeout=timeout_s, headers=headers) as client:
-            response = await client.request("POST", f"{base}{name}/run/", json={})
+            response = await client.request("POST", f"{base}{name}/run/", json=run_body)
             if response.status_code == 404:
                 listing = await client.request("GET", base)
                 published = (listing.json().get("results") or []) if listing.status_code == 200 else []
                 for old in (e["name"] for e in published):
                     if old != name and re.fullmatch(f"{re.escape(stem)}_{_HEX8}", old):
                         await client.request("DELETE", f"{base}{old}/")
-                body = {
-                    "name": name,
-                    "query": {"kind": "HogQLQuery", "query": sql},
-                    "is_materialized": True,
-                    "data_freshness_seconds": ENDPOINT_FRESH_S,
-                }
+                query = {"kind": "HogQLQuery", "query": sql}
+                body = {"name": name, "query": query, "is_materialized": variable is None}
+                if variable:
+                    code, default, _ = variable
+                    variable_id = await _string_variable(client, f"{project}/insight_variables/", code, default)
+                    if variable_id is None:
+                        return _rows("timeline_variable_unavailable")
+                    query["variables"] = {variable_id: {"variableId": variable_id, "code_name": code, "value": default}}
+                else:
+                    body["data_freshness_seconds"] = ENDPOINT_FRESH_S
                 await client.request("POST", base, json=body)  # refused when another task published it first
-                response = await client.request("POST", f"{base}{name}/run/", json={})
+                response = await client.request("POST", f"{base}{name}/run/", json=run_body)
     except httpx.TimeoutException:
         return _rows("timeout")
     except Exception as e:  # noqa: BLE001
@@ -86,6 +101,27 @@ async def endpoint(stem: str, sql: str, *, timeout_s: float = 15.0) -> dict:
         results=list(data.get("results") or []),
         as_of=data.get("endpoint_materialized_at") or data.get("last_refresh"),
     )
+
+
+async def _string_variable(client: httpx.AsyncClient, url: str, code: str, default: str) -> str | None:
+    # Creating first also handles two backend instances publishing concurrently. Find the winner if it exists.
+    created = await client.request("POST", url, json={"name": code, "type": "String", "default_value": default})
+    if created.status_code == 201:
+        return created.json()["id"]
+    if created.status_code not in (400, 403, 409):
+        return None
+    page = 1
+    while True:
+        response = await client.request("GET", url, params={"page": page})
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        for item in data["results"]:
+            if item["code_name"] == code and item["type"] == "String":
+                return item["id"]
+        if not data.get("next"):
+            return None
+        page += 1
 
 
 async def delete_person(user_id: str) -> None:

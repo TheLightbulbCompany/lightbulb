@@ -167,6 +167,35 @@ def test_spark_accounts_failure_blocks_default_metrics_and_preserves_team_usage(
     assert body["data"]["unavailable"] == ["overview"]
     assert body["data"]["overview"] is None
     assert body["data"]["usage"]["voice_vs_typed"] == {"voice": 0, "typed": 0}
-    assert body["data"]["downloads"] == []
     assert "private database details" not in response.text
     accounts.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "people?email=sample",
+        "people/user_Test",
+        "traces/user_Test/2026-11-30",
+        "tools",
+    ],
+)
+def test_spark_people_routes_require_admin(app, client, path):
+    _as_non_admin(app)
+    assert client.get(f"/api/v1/ops/spark/{path}", headers=_auth("clerk-token")).status_code == 403
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "people/user_Bad.id",
+        "people/user_Test?before=invalid",
+        "traces/user_Bad.id/2026-11-30",
+        "traces/user_Test/2026-1-30",
+        "traces/user_Test/2026-02-30",
+    ],
+)
+def test_spark_people_reject_invalid_parameters(app, client, monkeypatch, path):
+    _as_admin(app)
+    monkeypatch.setattr("core.auth.settings.PLATFORM_ADMIN_USER_IDS", "user_admin")
+    assert client.get(f"/api/v1/ops/spark/{path}", headers=_auth("clerk-token")).status_code == 422

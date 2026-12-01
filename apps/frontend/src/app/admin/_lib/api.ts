@@ -235,3 +235,60 @@ export type SparkCount = { key: string; count: number };
 export async function getSpark(token: string, days: SparkDays, team: boolean): Promise<OpsEnvelope<SparkData | null> | null> {
   return adminFetch<OpsEnvelope<SparkData | null>>(token, `/ops/spark?days=${days}&team=${team ? 1 : 0}`);
 }
+
+export type Account = {
+  user_id: string;
+  email: string;
+  created: number;
+  status: string;
+  trial_ends: number | null;
+  voice_s: number;
+  paying: boolean;
+};
+
+export type PersonHistory = {
+  account: Account;
+  stripe: { status: string; payments: { at: number; amount_usd: number }[] } | null;
+  timeline: { at: string; kind: string; label: string; detail: string; task_id?: string | null }[];
+  next_before: string | null;
+  events_available: boolean;
+};
+
+export type TopTools = { tools: { name: string; count: number }[]; partial: boolean };
+
+export type TraceSpan = {
+  name: string;
+  kind: string;
+  start_ms: number;
+  duration_ms: number;
+  tool: string | null;
+  error: string | null;
+};
+
+type TaskTrace = {
+  task_id: string;
+  started: string;
+  duration_ms: number;
+  request: string | null;
+  answer: string | null;
+  spans: TraceSpan[];
+};
+
+export type Trace = TaskTrace | { task_id: string; error: "unreadable" };
+
+export function searchSparkPeople(token: string, email: string) {
+  return adminFetch<Account[]>(token, `/ops/spark/people?${new URLSearchParams({ email })}`);
+}
+
+export function getSparkPerson(token: string, userId: string, before?: string) {
+  const query = before ? `?${new URLSearchParams({ before })}` : "";
+  return adminFetch<PersonHistory>(token, `/ops/spark/people/${encodeURIComponent(userId)}${query}`);
+}
+
+export function getSparkTraces(token: string, userId: string, day: string) {
+  return adminFetch<Trace[]>(token, `/ops/spark/traces/${encodeURIComponent(userId)}/${encodeURIComponent(day)}`);
+}
+
+export function getSparkTools(token: string, team: boolean) {
+  return adminFetch<TopTools>(token, `/ops/spark/tools?team=${team ? 1 : 0}`);
+}

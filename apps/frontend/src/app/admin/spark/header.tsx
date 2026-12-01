@@ -3,7 +3,7 @@ import Link from "next/link";
 import type { SparkDays } from "../_lib/api";
 import { GeneratedTime } from "./generated-time";
 
-const tabs = ["overview", "usage", "growth", "money", "quality"] as const;
+const tabs = ["overview", "usage", "growth", "money", "quality", "people"] as const;
 export type SparkTab = (typeof tabs)[number];
 
 export function Header({
@@ -36,7 +36,7 @@ export function Header({
           </p>
           {generatedAt ? <GeneratedTime timestamp={generatedAt} /> : null}
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-sm">
+        {tab !== "people" ? <div className="flex flex-wrap items-center gap-3 text-sm">
           <nav aria-label="Date range" className="flex flex-wrap gap-1 rounded-lg border border-border bg-card p-1">
             {([7, 30, 90] as const).map((range) => (
               <Link key={range} href={href(tab, range)} prefetch={false} aria-label={`Last ${range} days`}
@@ -57,7 +57,7 @@ export function Header({
               Show team
             </button>
           </form>
-        </div>
+        </div> : null}
       </div>
       <nav aria-label="Spark metrics" className="flex flex-wrap gap-x-2 border-b border-border text-sm">
         {tabs.map((item) => (

@@ -55,8 +55,8 @@ class _Scripted:
     async def __aexit__(self, *exc):
         return False
 
-    async def request(self, method, url, json=None):
-        path = url.split("/endpoints/")[1]
+    async def request(self, method, url, json=None, params=None):
+        path = url.split("/endpoints/")[1] if "/endpoints/" in url else "insight_variables/"
         self.calls.append((method, path, json))
         answer = self.script[(method, path)]
         answer = answer.pop(0) if isinstance(answer, list) else answer
@@ -295,3 +295,46 @@ async def test_delete_person_flushes_queued_events_before_the_delete(monkeypatch
     with patch("core.services.posthog_admin.httpx.AsyncClient", new=client):
         await posthog_admin.delete_person("user_a")
     assert order == ["flush", "delete"]
+
+
+async def test_live_endpoint_binds_identity_only_when_running(monkeypatch):
+    import hashlib
+
+    from core.services import posthog_admin
+
+    _apply_posthog_settings(monkeypatch)
+    query = "select {variables.spark_timeline_cursor}"
+    stem = "spark_dev_timeline"
+    name = f"{stem}_{hashlib.sha1(query.encode()).hexdigest()[:8]}"
+    client = _Scripted(
+        {
+            ("POST", f"{name}/run/"): [_make_response(404), _make_response(200, ROWS)],
+            ("GET", ""): _make_response(200, {"results": []}),
+            ("POST", "insight_variables/"): _make_response(201, {"id": "fixture-variable-id"}),
+            ("POST", ""): _make_response(201),
+        }
+    )
+    with patch("core.services.posthog_admin.httpx.AsyncClient", client):
+        result = await posthog_admin.endpoint(
+            stem,
+            query,
+            variable=("spark_timeline_cursor", "|0|z", "user_Test|123|e1"),
+        )
+
+    assert result["error"] is None
+    assert client.calls[-2][2] == {
+        "name": name,
+        "is_materialized": False,
+        "query": {
+            "kind": "HogQLQuery",
+            "query": query,
+            "variables": {
+                "fixture-variable-id": {
+                    "variableId": "fixture-variable-id",
+                    "code_name": "spark_timeline_cursor",
+                    "value": "|0|z",
+                },
+            },
+        },
+    }
+    assert client.calls[-1][2] == {"variables": {"spark_timeline_cursor": "user_Test|123|e1"}}

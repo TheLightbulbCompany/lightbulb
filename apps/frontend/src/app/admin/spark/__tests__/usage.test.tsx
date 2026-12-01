@@ -6,7 +6,10 @@ import AdminSparkPage from "../page";
 
 const getSpark = vi.hoisted(() => vi.fn());
 vi.mock("@clerk/nextjs/server", () => ({ auth: async () => ({ getToken: async () => "t" }) }));
-vi.mock("../../_lib/api", () => ({ getSpark }));
+vi.mock("../../_lib/api", () => ({
+  getSpark,
+  getSparkTools: async () => ({ tools: [{ name: "open_app", count: 3 }], partial: false }),
+}));
 
 const usage: Usage = {
   days: 7,
@@ -33,6 +36,8 @@ async function renderUsage(activity: Usage | null, unavailable: string[] = [], f
 it("shows conversation activity in the selected range and labels the fixed reporting windows", async () => {
   await renderUsage(usage);
 
+  expect(screen.getByRole("heading", { name: "What people use Spark for" })).toBeTruthy();
+  expect(screen.getByText("open_app")).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Weekly conversations" })).toBeTruthy();
   expect(within(screen.getByRole("list", { name: "Weekly conversations" })).getByText("2026-11-23")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Usage" }).getAttribute("aria-current")).toBe("page");

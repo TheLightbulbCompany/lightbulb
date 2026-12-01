@@ -3,8 +3,16 @@ import { renderToString } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getSpark = vi.fn();
+const getSparkPerson = vi.fn();
+const getSparkTraces = vi.fn();
+const getSparkTools = vi.fn();
 vi.mock("@clerk/nextjs/server", () => ({ auth: async () => ({ getToken: async () => "t" }) }));
-vi.mock("../../_lib/api", () => ({ getSpark: (...a: unknown[]) => getSpark(...a) }));
+vi.mock("../../_lib/api", () => ({
+  getSpark: (...a: unknown[]) => getSpark(...a),
+  getSparkPerson: (...a: unknown[]) => getSparkPerson(...a),
+  getSparkTraces: (...a: unknown[]) => getSparkTraces(...a),
+  getSparkTools: (...a: unknown[]) => getSparkTools(...a),
+}));
 vi.mock("../charts", () => ({ DoersChart: () => null, WeeklyPeopleChart: () => null }));
 vi.mock(import("../sections"), async (importOriginal) => {
   const stub = (name: string) => {
@@ -235,5 +243,22 @@ describe("spark page", () => {
     });
     render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
     expect(screen.getByText("Money metrics are unavailable.")).toBeTruthy();
+  });
+});
+
+describe("Spark People page", () => {
+  it("loads the selected person and day independently of metrics", async () => {
+    getSpark.mockClear();
+    getSparkPerson.mockResolvedValue({
+      account: { user_id: "user_Test", email: "sample@example.test", created: 0, status: "trialing", trial_ends: null, voice_s: 0 },
+      stripe: null, timeline: [], next_before: null, events_available: true,
+    });
+    getSparkTraces.mockResolvedValue([]);
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "people", user: "user_Test", day: "2026-11-30" }) }));
+    expect(getSpark).not.toHaveBeenCalled();
+    expect(getSparkPerson).toHaveBeenCalledWith("t", "user_Test", undefined);
+    expect(getSparkTraces).toHaveBeenCalledWith("t", "user_Test", "2026-11-30");
+    expect(screen.getByRole("heading", { name: "sample@example.test" })).toBeInTheDocument();
+    expect(screen.getByText("No task traces for this UTC day.")).toBeInTheDocument();
   });
 });

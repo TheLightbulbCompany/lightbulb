@@ -3,15 +3,16 @@ import { auth } from "@clerk/nextjs/server";
 import { Card } from "@/components/admin/Card";
 import { ErrorBanner } from "@/components/admin/ErrorBanner";
 
-import { getSpark } from "../_lib/api";
+import { getSpark, getSparkPerson, getSparkTools, getSparkTraces, searchSparkPeople } from "../_lib/api";
 import { Growth } from "./growth";
 import { Header, type SparkTab } from "./header";
 import { Money } from "./money";
 import { Overview } from "./overview";
+import { People, ToolUsage } from "./people";
 import { Quality } from "./quality";
 import { Usage } from "./usage";
 import { DoersChart } from "./charts";
-import { Cohorts, Headline, Invites, People } from "./sections";
+import { Cohorts, Headline, Invites, People as InstallPeople } from "./sections";
 
 export const dynamic = "force-dynamic";
 // The backend may take up to 25 seconds (the first load after a query changes); the API gateway allows 30.
@@ -33,14 +34,36 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
   const query = await searchParams;
   const requestedTab = query?.tab;
   const tab: SparkTab =
-    requestedTab === "usage" || requestedTab === "growth" || requestedTab === "money" || requestedTab === "quality"
+    requestedTab === "usage" || requestedTab === "growth" || requestedTab === "money" || requestedTab === "quality" || requestedTab === "people"
       ? requestedTab
       : "overview";
   const days = query?.days === "30" ? 30 : query?.days === "90" ? 90 : 7;
   const team = query?.team === "1";
   const { getToken } = await auth();
   const token = await getToken();
-  const env = token ? await getSpark(token, days, team) : null;
+  if (tab === "people") {
+    const email = typeof query?.email === "string" ? query.email.trim() : undefined;
+    const user = typeof query?.user === "string" ? query.user : undefined;
+    const day = typeof query?.day === "string" ? query.day : new Date().toISOString().slice(0, 10);
+    const selected = typeof query?.task === "string" ? query.task : undefined;
+    const before = typeof query?.before === "string" ? query.before : undefined;
+    const [matches, history, traces] = await Promise.all([
+      token && email ? searchSparkPeople(token, email) : null,
+      token && user ? getSparkPerson(token, user, before) : null,
+      token && user ? getSparkTraces(token, user, day) : null,
+    ]);
+    return (
+      <div className="space-y-6">
+        <Header tab={tab} days={days} team={team} />
+        <People email={email} matches={matches} user={user} history={history} day={day} traces={traces} selected={selected} />
+      </div>
+    );
+  }
+
+  const [env, tools] = await Promise.all([
+    token ? getSpark(token, days, team) : null,
+    token && tab === "usage" ? getSparkTools(token, team) : null,
+  ]);
   const data = env?.data;
   const off = data?.unavailable ?? [];
 
@@ -81,7 +104,7 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
             <Cohorts data={data} />
           </Section>
           <Section title="People" keys={["people"]} off={off}>
-            <People data={data} />
+            <InstallPeople data={data} />
           </Section>
           <Section title="Invites" keys={["invites"]} off={off}>
             <Invites data={data} />
@@ -109,6 +132,8 @@ export default async function AdminSparkPage({ searchParams }: { searchParams?: 
       {data && tab === "quality" ? (
         <Quality data={off.includes("quality") ? null : data.quality ?? null} days={days} />
       ) : null}
+
+      {tab === "usage" ? <ToolUsage data={tools} /> : null}
 
       {data && tab === "usage" ? (
         <Usage

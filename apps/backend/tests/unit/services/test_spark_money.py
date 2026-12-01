@@ -71,7 +71,7 @@ def test_money_uses_stripe_for_revenue_and_keeps_per_user_cost_estimates():
         "estimate": True,
     }
     assert result["trial_to_paid"] == {"k": 1, "n": 1}
-    assert result["checks"][0]["ok"] is None
+    assert result["checks"][0]["ok"] is True
     assert result["checks"][0]["reason"] == "coverage_unverified"
     assert result["checks"][1]["ok"] is True
 
@@ -191,7 +191,10 @@ async def test_openai_costs_paginates_only_verified_live_voice_lines(monkeypatch
             return httpx.Response(
                 200,
                 json={
-                    "data": [bucket("2026-11-30", 0.05, "voice, active")],
+                    "data": [
+                        {"start_time": _at("2026-11-29"), "results": []},
+                        bucket("2026-11-30", 0.05, "voice, active"),
+                    ],
                     "has_more": True,
                     "next_page": "next",
                 },
@@ -206,7 +209,8 @@ async def test_openai_costs_paginates_only_verified_live_voice_lines(monkeypatch
         )
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(**kw, transport=httpx.MockTransport(handle)))
-    assert await sm.openai_costs(_at("2026-11-30"), _at("2026-12-02")) == [
+    assert await sm.openai_costs(_at("2026-11-28"), _at("2026-12-02")) == [
+        {"day": "2026-11-29", "usd": 0},
         {"day": "2026-11-30", "usd": 0.05},
         {"day": "2026-12-01", "usd": 0.02},
     ]
@@ -305,10 +309,11 @@ async def test_show_team_changes_actor_scope_and_reconciliation(monkeypatch):
         "ours": None,
         "theirs": 0.07,
         "estimate": False,
+        "difference_usd": None,
         "ok": None,
     }
     assert team["checks"][0]["ours"] == 0.07
-    assert team["checks"][0]["ok"] is None
+    assert team["checks"][0]["ok"] is True
     assert team["checks"][0]["reason"] == "coverage_unverified"
     assert default["openai_project"] == {"reported_usd": 0.07, "reported_days": 7, "expected_days": 7}
     assert [user["email"] for user in default["per_user"]] == ["a@example.com"]
@@ -358,4 +363,22 @@ def test_partial_project_cost_does_not_become_a_complete_billed_tile_or_a_pass()
     assert money["openai_project"] == {"reported_usd": 0.10, "reported_days": 1, "expected_days": 7}
     assert money["checks"][0]["reason"] == "billing_incomplete"
     assert money["checks"][0]["theirs"] is None
+    assert money["checks"][0]["difference_usd"] is None
     assert money["checks"][0]["ok"] is None
+
+
+def test_openai_comparison_shows_coverage_caveat_within_and_outside_five_percent():
+    billed = _cost_days(NOW.date(), 7, {"2026-12-01": 4})
+    for tracked, expected_difference, within_tolerance in [(3.80, -0.20, True), (4.21, 0.21, False)]:
+        voice = [["person_a", "user_a", "", "2026-12-01", 60, tracked, "estimate"]]
+        fact = sm.money(sm.StripeFacts([], [], []), billed, voice, [], NOW, 7)["checks"][0]
+        assert fact == {
+            "name": "OpenAI voice cost",
+            "scope": "live_project",
+            "reason": "coverage_unverified",
+            "ours": tracked,
+            "theirs": 4,
+            "estimate": True,
+            "difference_usd": expected_difference,
+            "ok": within_tolerance,
+        }

@@ -187,6 +187,7 @@ def money(
     paying = len(active) if active is not None else None
     account_paying = sum(row["paying"] for row in accounts) if accounts is not None else None
     reason = "team_excluded"
+    difference, within_tolerance = None, None
     if include_team:
         if billed_cost is None:
             reason = "billing_incomplete"
@@ -196,6 +197,10 @@ def money(
             # Team inclusion aligns actor scope. Opted-out and missing telemetry still prevent
             # proving that tracked sessions cover all usage charged to the project.
             reason = "coverage_unverified"
+            difference = _difference(session_cost, billed_cost)
+            threshold = abs(billed_cost) * 0.05
+            gap = abs(difference)
+            within_tolerance = gap <= threshold or math.isclose(gap, threshold)
     return {
         "tiles": {
             # Current Stripe objects cannot establish what was active at the comparison cutoff.
@@ -226,7 +231,8 @@ def money(
                 "ours": session_cost if include_team else None,
                 "theirs": billed_cost,
                 "estimate": session_estimate if include_team else False,
-                "ok": None,
+                "difference_usd": difference,
+                "ok": within_tolerance,
             },
             {
                 "name": "Stripe live subscriptions",
@@ -426,7 +432,12 @@ async def openai_costs(start: int, end: int) -> list[dict] | None:
                 body = response.json()
                 for bucket in body["data"]:
                     day = _day(bucket["start_time"])
-                    for row in bucket["results"]:
+                    results = bucket["results"]
+                    if not isinstance(results, list):
+                        raise ValueError("invalid bucket results")
+                    # An empty returned bucket reports no charges. An omitted date stays absent.
+                    totals.setdefault(day, 0.0)
+                    for row in results:
                         if row["project_id"] != project or row["line_item"] not in lines:
                             raise ValueError("unexpected cost scope")
                         amount = row["amount"]

@@ -10,12 +10,14 @@ def query(event_filter: str, account_filter: str) -> str:
     # each full window, since summing daily counts would count the same person repeatedly.
     # Terminal sources win. For older events, correlate a start within the same install and person.
     # Look one day farther back for tasks that began just before the longest window.
+    # Crash retries reuse the event UUID and can coexist until PostHog merges them.
     return f"""
         select period, category, metric_key, metric_platform,
-          countIf(event != 'task_failed' or category = 'failure'),
+          if(category = 'crash' or (category = 'problem' and metric_key = 'crash'),
+             uniqExact(uuid), countIf(event != 'task_failed' or category = 'failure')),
           if(category in ('crash', 'opened'), uniqExact(person_id), countIf(event = 'task_failed'))
         from (
-          select e.event as event, e.person_id as person_id, e.timestamp as timestamp,
+          select e.event as event, e.person_id as person_id, e.timestamp as timestamp, e.uuid as uuid,
             arrayJoin([7, 30, 90]) as period,
             arrayJoin(multiIf(e.event = 'task_completed', ['version', 'platform', 'provider'],
                               e.event = 'task_failed', ['version', 'platform', 'provider', 'failure'],
@@ -29,7 +31,7 @@ def query(event_filter: str, account_filter: str) -> str:
                     coalesce(nullIf(toString(e.properties.kind), ''), 'unknown')) as metric_key,
             if(category in ('crash', 'opened'), e.app_platform, '') as metric_platform
           from (
-            select event, person_id, timestamp, properties,
+            select event, person_id, timestamp, uuid, properties,
               coalesce(nullIf(if(event = 'update_installed', toString(properties.to_version),
                                   toString(properties.app_version)), ''), 'unknown') as app_version,
               nullIf(toString(properties.install_id), '') as install_id,

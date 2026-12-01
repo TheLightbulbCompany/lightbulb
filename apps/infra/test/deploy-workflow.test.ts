@@ -29,12 +29,7 @@ describe("deploy.yml", () => {
 
   it("passes the Spark live OpenAI configuration only to the prod deployment", () => {
     const prod = job("prod");
-    for (const name of [
-      "OPENAI_LIVE_PROJECT_ID",
-      "OPENAI_LIVE_VOICE_LINE_ITEMS",
-      "OPENAI_LIVE_BILLING_START_DATE",
-      "OPENAI_ADMIN_KEY_READY",
-    ]) {
+    for (const name of ["OPENAI_LIVE_PROJECT_ID", "OPENAI_LIVE_VOICE_LINE_ITEMS", "OPENAI_ADMIN_KEY_READY"]) {
       const binding = `${name}: ${"$"}{{ vars.${name} }}`;
       expect(prod).toContain(binding);
       expect(yaml.split(binding)).toHaveLength(2);

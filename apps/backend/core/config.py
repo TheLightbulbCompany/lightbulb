@@ -121,8 +121,6 @@ class Settings(BaseSettings):
     OPENAI_ADMIN_KEY: str = ""
     OPENAI_LIVE_PROJECT_ID: str = ""
     OPENAI_LIVE_VOICE_LINE_ITEMS: list[str] = []
-    # First verified complete production-only UTC day (YYYY-MM-DD).
-    OPENAI_LIVE_BILLING_START_DATE: str = ""
 
     # Billing / Stripe
     STRIPE_SECRET_KEY: str = ""

@@ -78,6 +78,4 @@ jobs:
           # Use the verified Spark live project ID and a JSON array of exact Costs API line item names.
           OPENAI_LIVE_PROJECT_ID: ${{ vars.OPENAI_LIVE_PROJECT_ID }}
           OPENAI_LIVE_VOICE_LINE_ITEMS: ${{ vars.OPENAI_LIVE_VOICE_LINE_ITEMS }}
-          # First full UTC day after dev switches off the live project, in YYYY-MM-DD format.
-          OPENAI_LIVE_BILLING_START_DATE: ${{ vars.OPENAI_LIVE_BILLING_START_DATE }}
           OPENAI_ADMIN_KEY_READY: ${{ vars.OPENAI_ADMIN_KEY_READY }}

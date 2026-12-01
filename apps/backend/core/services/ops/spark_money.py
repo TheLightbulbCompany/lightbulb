@@ -409,17 +409,6 @@ async def openai_costs(start: int, end: int) -> list[dict] | None:
     if settings.ENVIRONMENT != "prod" or not (key and project and lines and all(lines)):
         return None
 
-    configured_date = settings.OPENAI_LIVE_BILLING_START_DATE
-    try:
-        first_day = date.fromisoformat(configured_date)
-    except ValueError:
-        return None
-    if first_day.isoformat() != configured_date:
-        return None
-    start = max(start, int(datetime.combine(first_day, datetime.min.time(), UTC).timestamp()))
-    if start >= end:
-        return []
-
     params = {
         "start_time": start,
         "end_time": end,
@@ -442,10 +431,7 @@ async def openai_costs(start: int, end: int) -> list[dict] | None:
                 response.raise_for_status()
                 body = response.json()
                 for bucket in body["data"]:
-                    bucket_start = bucket["start_time"]
-                    if not start <= bucket_start < end:
-                        continue
-                    day = _day(bucket_start)
+                    day = _day(bucket["start_time"])
                     results = bucket["results"]
                     if not isinstance(results, list):
                         raise ValueError("invalid bucket results")

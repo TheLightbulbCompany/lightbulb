@@ -271,14 +271,25 @@ async def close_and_wait(sid: str, reason: str) -> None:
     await end_session(sid, reason, 0)  # a no-op when the sideband ended it
 
 
-async def end_session(sid: str, reason: str, seconds: int) -> bool:
+async def end_session(sid: str, reason: str, seconds: int, *, final_split: tuple[int, int] | None = None) -> bool:
     """Mark the session ended, free its slot and add its seconds to the person's total, once: the row's
     condition makes a replayed close (or a second task's) a no-op. False when it had already ended."""
     row = await get(sid)
     if not row or row.get("status") != ACTIVE:
         return False
     at, users = now(), get_table("users")
-    seconds = max(int(seconds), int(row.get("usageSeconds", 0)))
+    recorded_seconds = int(row.get("usageSeconds", 0))
+    seconds = max(int(seconds), recorded_seconds)
+    if final_split is not None and sum(final_split) != seconds:
+        final_split = None
+    split = final_split
+    if split is None and recorded_seconds == seconds and "activeSeconds" in row and "standbySeconds" in row:
+        split = (int(row["activeSeconds"]), int(row["standbySeconds"]))
+    fields, remove, split_values = "", ", activeSeconds, standbySeconds", {}
+    if split is not None and sum(split) == seconds:
+        fields = ", activeSeconds = :a, standbySeconds = :p"
+        remove = ""
+        split_values = {":a": split[0], ":p": split[1]}
     try:
         await transact(
             users,
@@ -287,13 +298,13 @@ async def end_session(sid: str, reason: str, seconds: int) -> bool:
                     "Update": {
                         "TableName": _table().name,
                         "Key": _key(sid),
-                        "UpdateExpression": "SET endedAt = :now, endedReason = :r, usageSeconds = :s, session_ttl = :ttl "
-                        "REMOVE #st, leaseOwner, leaseUntil",
+                        "UpdateExpression": "SET endedAt = :now, endedReason = :r, usageSeconds = :s, session_ttl = :ttl"
+                        + fields + " REMOVE #st, leaseOwner, leaseUntil" + remove,
                         "ConditionExpression": "#st = :active",
                         "ExpressionAttributeNames": {"#st": "status"},
                         "ExpressionAttributeValues": {
                             ":now": at, ":r": reason, ":s": seconds, ":ttl": at + ENDED_TTL_S, ":active": ACTIVE,
-                        },
+                        } | split_values,
                     }
                 },
                 {
@@ -314,7 +325,15 @@ async def end_session(sid: str, reason: str, seconds: int) -> bool:
     if reason != "signed_out" and settings.SPARK_STORE_ENABLED:  # signed_out: the account is being deleted
         spawn(_store_session(row))
     client = row.get("client") or {}
-    props = {"seconds": seconds, "kind": row.get("kind"), "ended_reason": reason}
+    active, standby = final_split if final_split is not None else (seconds, 0)
+    cost = (active * settings.SPARK_VOICE_USD_PER_ACTIVE_MIN + standby * settings.SPARK_VOICE_USD_PER_STANDBY_MIN) / 60
+    props = {
+        "seconds": seconds,
+        "kind": row.get("kind"),
+        "ended_reason": reason,
+        "cost_usd": round(cost, 6),
+        "priced": "usage" if final_split is not None else "estimate",
+    }
     for prop, value in (
         ("brain", client.get("brain")),
         ("platform", client.get("platform")),
@@ -501,6 +520,11 @@ async def _tick(ws, s: dict) -> bool:
     for field in ("expiresAt", "closeReason"):
         if s.get(field):
             expression, values = f"{expression}, {field} = :{field}", values | {f":{field}": s[field]}
+    if "activeSeconds" in s:
+        expression += ", activeSeconds = :activeSeconds, standbySeconds = :standbySeconds"
+        values.update({":activeSeconds": s["activeSeconds"], ":standbySeconds": s["standbySeconds"]})
+    else:
+        expression += " REMOVE activeSeconds, standbySeconds"
     if (row := await _lease(s["sessionId"], at, expression, values)) is None:
         return False
     s["closeRequested"] = row.get("closeRequested")
@@ -595,10 +619,22 @@ async def _transcribe(s: dict, role: str, delta: str, start_ms) -> None:
     turn[1] = time.monotonic()
 
 
-def _seconds(event: dict) -> int | None:
+def _record_usage(s: dict, event: dict) -> int | None:
+    """Keep the most recent cumulative total and a complete split for that total, when available."""
     usage = event.get("usage")
-    seconds = usage.get("seconds") if isinstance(usage, dict) else None
-    return seconds if type(seconds) is int else None
+    if not isinstance(usage, dict) or type(seconds := usage.get("seconds")) is not int or seconds < 0:
+        return None
+    previous = int(s["usageSeconds"])
+    if seconds < previous:  # sideband replays can include earlier usage snapshots
+        return seconds
+    if seconds > previous:
+        s.pop("activeSeconds", None)
+        s.pop("standbySeconds", None)
+    s["usageSeconds"] = seconds
+    active, standby = usage.get("active_seconds"), usage.get("paused_seconds")
+    if type(active) is int and type(standby) is int and min(active, standby) >= 0 and active + standby == seconds:
+        s.update(activeSeconds=active, standbySeconds=standby)
+    return seconds
 
 
 async def _event(s: dict, raw) -> bool:
@@ -611,10 +647,8 @@ async def _event(s: dict, raw) -> bool:
         put_metric("os_voice.sideband.bad_event")
         return False
     if kind == "session.usage.updated":
-        if (seconds := _seconds(event)) is None:
+        if _record_usage(s, event) is None:
             put_metric("os_voice.sideband.bad_event")
-        else:
-            s["usageSeconds"] = max(int(s["usageSeconds"]), seconds)  # cumulative: never summed
     elif kind == "session.started":
         session = event.get("session")
         if isinstance(session, dict) and type(session.get("expires_at")) is int:
@@ -627,9 +661,12 @@ async def _event(s: dict, raw) -> bool:
             await _transcribe(s, _ROLES[kind], event["delta"], event.get("start_ms"))
     elif kind == "session.closed":
         await _flush(s)
-        seconds = max(int(s["usageSeconds"]), _seconds(event) or 0)
+        final_seconds = _record_usage(s, event)
+        final_split = None
+        if final_seconds == s["usageSeconds"] and "activeSeconds" in s:
+            final_split = (int(s["activeSeconds"]), int(s["standbySeconds"]))
         reason = s.get("closeReason") or _REASONS.get(event.get("reason"), "upstream")
-        await end_session(s["sessionId"], reason, seconds)
+        await end_session(s["sessionId"], reason, int(s["usageSeconds"]), final_split=final_split)
         return True
     elif kind == "error":
         error = event.get("error") if isinstance(event.get("error"), dict) else {}

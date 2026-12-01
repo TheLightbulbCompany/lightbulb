@@ -151,6 +151,9 @@ class Settings(BaseSettings):
     SPARK_PRICE_USD: int = 20
     # What a minute of Spark voice costs us (gpt-live-1.1): a calibration value for the margin metric, unverified.
     SPARK_VOICE_USD_PER_MIN: float = 0.05
+    # GPT-Live bills per second at these per-minute rates. https://developers.openai.com/api/docs/pricing (2026-12-01)
+    SPARK_VOICE_USD_PER_ACTIVE_MIN: float = 0.05
+    SPARK_VOICE_USD_PER_STANDBY_MIN: float = 0.02
 
     #: Apple push key for Spark's sealed phone alerts (core/services/apns.py has the JSON shape). From Secrets Manager;
     #: the CDK placeholder is not that shape, so alerts answer "unconfigured" until the owner stores the real key.

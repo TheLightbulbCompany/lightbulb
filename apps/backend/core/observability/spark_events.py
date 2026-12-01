@@ -39,6 +39,10 @@ def _seconds(v: object) -> bool:
     return type(v) is int and 0 <= v <= 86400
 
 
+def _nonnegative_amount(v: object) -> bool:
+    return type(v) in (int, float) and 0 <= v < float("inf")
+
+
 _METHOD = _enum("apple", "google", "email")
 _PROVIDER = _enum("chatgpt", "claude")
 _PERMISSION = _enum("microphone", "accessibility", "screen_recording")
@@ -135,6 +139,22 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     },
 }
 
+# Enforced for the server event families listed here. None keeps existing trusted properties as supplied.
+SERVER_EVENT_PROPERTIES: dict[str, dict[str, Callable[[object], bool] | None]] = {
+    "voice_session_ended": {
+        "seconds": None,
+        "kind": None,
+        "ended_reason": None,
+        "brain": None,
+        "platform": None,
+        "full_access": None,
+        "model": None,
+        "app_version": None,
+        "cost_usd": _nonnegative_amount,
+        "priced": _enum("usage", "estimate"),
+    },
+}
+
 
 # The fixed fields every app event body may carry: body key, then the property it becomes and its validator.
 COMMON: dict[str, tuple[str, Callable[[object], bool]]] = {
@@ -185,11 +205,14 @@ def server_event(
     with `$process_person_profile: false`, so it creates or changes no person (the key still sets the uuid).
     Never raises."""
     try:
+        props = properties or {}
+        if event in SERVER_EVENT_PROPERTIES:
+            rules = SERVER_EVENT_PROPERTIES[event]
+            props = {k: v for k, v in props.items() if k in rules and (rules[k] is None or rules[k](v))}
         product_analytics.capture_product_event(
             distinct_id=str(uuid.uuid4()) if personless else user_id,
             event=event,
-            properties={**(properties or {}), "product": PRODUCT}
-            | ({"$process_person_profile": False} if personless else {}),
+            properties={**props, "product": PRODUCT} | ({"$process_person_profile": False} if personless else {}),
             set_person=facts(row, now) if row is not None else None,
             set_once=set_once,
             event_uuid=str(uuid.uuid5(NS, f"{event}:{key}")),

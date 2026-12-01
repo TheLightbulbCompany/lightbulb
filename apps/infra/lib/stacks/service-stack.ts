@@ -128,6 +128,14 @@ export class ServiceStack extends cdk.Stack {
       }),
     );
 
+    this.taskRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "SparkAccountSnapshot",
+        actions: ["dynamodb:Scan"],
+        resources: [tableArn("users")],
+      }),
+    );
+
     // The stage CMK encrypts the DynamoDB tables, the secrets and the Spark store.
     this.taskRole.addToPolicy(
       new iam.PolicyStatement({
@@ -291,8 +299,8 @@ export class ServiceStack extends cdk.Stack {
       POSTHOG_HOST: "https://us.posthog.com",
       POSTHOG_PROJECT_ID: "380894",
       // PostHog project (phc_) INGESTION key for server-side capture. Write-only and public (the
-      // same key the frontend ships), so it lives in the plain env block, NOT secrets.
-      POSTHOG_PROJECT_WRITE_KEY: "phc_nzqnGGPwHfrKycptH3TViSAo3uaxT8CHAXovvHnBGEma",
+      // same key the frontend ships). An empty key disables the bridge in dev.
+      POSTHOG_PROJECT_WRITE_KEY: env === "prod" ? "phc_nzqnGGPwHfrKycptH3TViSAo3uaxT8CHAXovvHnBGEma" : "",
     };
 
     const secret = (envName: string, id: string, name: string) =>

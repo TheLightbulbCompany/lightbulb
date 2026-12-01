@@ -65,7 +65,48 @@ export interface SparkPerson {
   email: string | null;
 }
 
+export type SparkDays = 7 | 30 | 90;
+
+type OverviewTile = "users" | "active" | "new" | "conversations" | "voice_min" | "trials" | "paying";
+
+export interface OverviewPerson {
+  email: string | null;
+  user_id: string | null;
+  status: string | null;
+  first: string | null;
+  last: string | null;
+  conversations: number;
+  days_active: number;
+  voice_min: number;
+  trend: "new" | "up" | "down" | "flat";
+}
+
+export interface Overview {
+  days: SparkDays;
+  tiles: Record<OverviewTile, { value: number; prev: number | null }>;
+  w1: Kn | null;
+  m1: Kn | null;
+  weekly: { week: string; new: number; returning: number; partial: boolean }[];
+  cohorts: { week: string; size: number; people: string[]; cells: (Kn | null)[] }[];
+  people: OverviewPerson[];
+  attention: string[];
+}
+
+export interface Usage {
+  days: SparkDays;
+  weekly: { week: string; conversations: number; voice_min: number; typed: number; people: number }[];
+  days_active: Record<string, number>;
+  habit: number | null;
+  by_hour: number[];
+  voice_vs_typed: { voice: number; typed: number };
+  comebacks: number;
+}
+
 export interface SparkData {
+  overview?: Overview | null;
+  usage?: Usage | null;
+  activity_through?: string;
+  unavailable?: string[];
   generated_at: string;
   wad: { last7: number; prev7: number; weekly: { week: string; partial: boolean; doers: number }[] };
   cohorts: {
@@ -164,6 +205,6 @@ export interface SparkData {
 
 export type SparkCount = { key: string; count: number };
 
-export async function getSpark(token: string): Promise<OpsEnvelope<SparkData | null> | null> {
-  return adminFetch<OpsEnvelope<SparkData | null>>(token, "/ops/spark");
+export async function getSpark(token: string, days: SparkDays, team: boolean): Promise<OpsEnvelope<SparkData | null> | null> {
+  return adminFetch<OpsEnvelope<SparkData | null>>(token, `/ops/spark?days=${days}&team=${team ? 1 : 0}`);
 }

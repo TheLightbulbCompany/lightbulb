@@ -129,6 +129,24 @@ describe("spark sections", () => {
     expect(screen.getByText("youtube")).toBeTruthy();
   });
 
+  it("puts the negative sign before the dollar sign in voice margins", () => {
+    const voice = DATA.money.voice!;
+    render(<Money data={{ ...DATA, money: { ...DATA.money, voice: {
+      ...voice,
+      top: [{ ...voice.top[0], margin_usd: -0.19 }],
+    } } }} />);
+    expect(screen.getByText("-$0.19")).toBeTruthy();
+  });
+
+  it("shows the subscription empty state alongside both voice tables", () => {
+    render(<Money data={{ ...DATA, money: { ...DATA.money, subs: null } }} />);
+    expect(screen.getByText("No subscriptions yet")).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "Month" })).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "Margin" })).toBeTruthy();
+    expect(screen.getByText("$5.50")).toBeTruthy();
+    expect(screen.getByText("top@x.co")).toBeTruthy();
+  });
+
   it("shows no data yet, never zeros, when events were never seen", () => {
     render(
       <>
@@ -137,7 +155,7 @@ describe("spark sections", () => {
         <Sources data={EMPTY} />
       </>,
     );
-    expect(screen.getAllByText("no data yet")).toHaveLength(4);
+    expect(screen.getAllByText("no data yet")).toHaveLength(3);
     expect(screen.queryByText("Paying users")).toBeNull();
   });
 

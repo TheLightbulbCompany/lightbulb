@@ -62,6 +62,27 @@ describe("ServiceStack — the Spark backend", () => {
     template.resourceCountIs("AWS::StepFunctions::StateMachine", 0);
   });
 
+  test.each([
+    ["dev", SERVICE_TEMPLATE_DEV],
+    ["prod", SERVICE_TEMPLATE_PROD],
+  ] as const)("%s backend task can scan only its stage's users table", (env, template) => {
+    const [taskDefinition] = Object.values(template.findResources("AWS::ECS::TaskDefinition"));
+    const [taskRoleId] = taskDefinition.Properties.TaskRoleArn["Fn::GetAtt"];
+    const scanStatements = ["AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"]
+      .flatMap((type) => Object.values(template.findResources(type)))
+      .filter(({ Properties }) => Properties.Roles?.some((role: { Ref?: string }) => role.Ref === taskRoleId))
+      .flatMap(({ Properties }) => Properties.PolicyDocument.Statement)
+      .filter(({ Action }) => [Action].flat().includes("dynamodb:Scan"));
+
+    expect(scanStatements).toEqual([
+      expect.objectContaining({
+        Action: "dynamodb:Scan",
+        Effect: "Allow",
+        Resource: `arn:aws:dynamodb:us-east-1:877352799272:table/lightbulb-${env}-users`,
+      }),
+    ]);
+  });
+
   test("the backend gets exactly the Spark secrets", () => {
     const names = backendContainer(SERVICE_TEMPLATE_DEV).Secrets.map((s: any) => s.Name).sort();
     expect(names).toEqual(
@@ -79,6 +100,14 @@ describe("ServiceStack — the Spark backend", () => {
         "STRIPE_WEBHOOK_SECRET",
       ].sort(),
     );
+  });
+
+  test("only production receives the PostHog ingestion key", () => {
+    const key = (template: Template) => backendContainer(template).Environment.find(
+      (entry: { Name: string }) => entry.Name === "POSTHOG_PROJECT_WRITE_KEY",
+    )?.Value;
+    expect(key(SERVICE_TEMPLATE_DEV) === "").toBe(true);
+    expect(Boolean(key(SERVICE_TEMPLATE_PROD))).toBe(true);
   });
 
   test("the backend env carries the Spark settings", () => {

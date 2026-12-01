@@ -133,7 +133,7 @@ export function Reliability({ data }: { data: SparkData }) {
 }
 
 const NO_DATA = <div className="text-xs text-muted-foreground">no data yet</div>;
-const usd = (v: number) => `$${v.toFixed(2)}`;
+const usd = (v: number) => `${v < 0 ? "-" : ""}$${Math.abs(v).toFixed(2)}`;
 const counts = (c: { key: string; count: number }[]) => c.map((x) => `${x.key} ${x.count}`).join(", ") || "none";
 const WITHIN: Record<string, string> = { lt5m: "< 5 min", lt30m: "< 30 min", lt2h: "< 2 h", lt24h: "< 24 h", later: "later", never: "never" };
 
@@ -202,7 +202,7 @@ export function Money({ data }: { data: SparkData }) {
             />
           </>
         ) : (
-          NO_DATA
+          <p className="text-xs text-muted-foreground">No subscriptions yet</p>
         )}
         {voice ? (
           <>

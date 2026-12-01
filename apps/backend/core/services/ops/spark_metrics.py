@@ -780,11 +780,18 @@ async def compute(include_team: bool = False, *, days: int = 7) -> _Payload:
     key = (include_team, days)
     cached = _cache.get(key)
     if cached is not None and cached[0] > time.monotonic():
-        return cached[1]
+        payload = cached[1]
+    else:
+        now = datetime.now(timezone.utc)
+        deadline = time.monotonic() + BUDGET_S
+        payload = await _shared(_loading_payload, key, lambda: _refresh_payload(include_team, days, now, deadline))
 
-    now = datetime.now(timezone.utc)
-    deadline = time.monotonic() + BUDGET_S
-    return await _shared(_loading_payload, key, lambda: _refresh_payload(include_team, days, now, deadline))
+    data, state, errors = payload
+    if data and (report := data.get("checks")) and report["ran_at"]:
+        stamp = datetime.fromisoformat(report["ran_at"])
+        stale = datetime.now(timezone.utc) - stamp > spark_check_report.FRESH_FOR
+        return {**data, "checks": {**report, "stale": stale}}, state, errors
+    return payload
 
 
 async def _metrics_sources(include_team: bool, now: datetime, deadline: float):
@@ -922,9 +929,6 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
     data["unavailable"] = sorted(unavailable)
     state = env.PARTIAL if errors else env.OK
     expires = min(account_batch.expires, posthog.expires, time.monotonic() + (FAIL_TTL_S if errors else OK_TTL_S))
-    if checks and checks["ran_at"] and not checks["stale"]:
-        stale_at = datetime.fromisoformat(checks["ran_at"]) + spark_check_report.FRESH_FOR
-        expires = min(expires, time.monotonic() + (stale_at - datetime.now(timezone.utc)).total_seconds())
     payload = (data, state, errors)
     _cache[include_team, days] = (expires, payload)
     return payload

@@ -11,6 +11,7 @@ const labels = {
 } satisfies Record<NightlyCheckName, { metric: string; source: string; currency?: boolean }>;
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const preciseUsd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 8 });
 const count = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
 const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 0 });
 
@@ -28,7 +29,9 @@ export function NightlyCheckMessages({ report }: { report: NightlyChecks }) {
 
   return problems.map(({ name, ours, theirs, ok, explanation }) => {
     const label = labels[name];
-    const format = "currency" in label ? usd : count;
+    const format = "currency" in label
+      ? (ours !== null && theirs !== null && ours !== theirs && usd.format(ours) === usd.format(theirs) ? preciseUsd : usd)
+      : count;
     const difference = ours !== null && theirs && ours !== theirs
       ? ` (${percent.format(Math.abs(ours - theirs) / Math.abs(theirs))} apart)`
       : "";

@@ -331,6 +331,12 @@ describe("nightly Spark data checks", () => {
     expect(screen.queryByRole("link", { name: "Nightly data checks need attention" })).toBeNull();
   });
 
+  it("shows different amounts for a sub-cent discrepancy against zero", async () => {
+    getSpark.mockResolvedValue(response({ ran_at, stale: false, checks: [{ ...voice, ours: 0.004, theirs: 0, ok: false }] }));
+    render(await AdminSparkPage({ searchParams: Promise.resolve({ tab: "money" }) }));
+    expect(screen.getByText("Voice cost: OpenAI $0.00, ours $0.004")).toBeTruthy();
+  });
+
   it("explains why voice billing could not be reconciled", async () => {
     const explanation = "OpenAI Costs API bucket unavailable. 2 voice closes lacked pricing from reported GPT-Live usage.";
     getSpark.mockResolvedValue(response({ ran_at, stale: false, checks: [{ ...voice, ok: null, explanation }] }));

@@ -9,13 +9,14 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from threading import current_thread
 
 import pytest
 
 os.environ.setdefault("CLERK_ISSUER", "https://test.clerk.accounts.dev")
 
 from core.observability import spark_store  # noqa: E402
-from core.services.ops import spark_metrics as sm  # noqa: E402
+from core.services.ops import spark_checks, spark_metrics as sm  # noqa: E402
 
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)  # Tuesday; current week = 2026-11-23 (partial)
 REAL_ACCOUNT_ROWS = sm.spark_accounts.account_rows
@@ -1176,10 +1177,21 @@ async def test_refresh_omits_retired_dashboard_queries_and_payload():
     assert not {"setup", "trials", "success", "funnel", "channels", "time_to_first_task", "heard_from"} & data.keys()
 
 
-@pytest.mark.parametrize("age, stale", [(35.9, False), (36.1, True)])
+@pytest.mark.parametrize("metrics_configured", [False, True])
+@pytest.mark.parametrize("age, elapsed_seconds, stale", [(36, 0, False), (36, 1, True), (36.1, 0, True)])
 @pytest.mark.asyncio
-async def test_compute_keeps_latest_nightly_report_when_metrics_are_unconfigured(monkeypatch, age, stale):
-    ran_at = datetime.now(timezone.utc) - timedelta(hours=age)
+async def test_compute_shows_latest_nightly_report_with_response_freshness(
+    monkeypatch, age, elapsed_seconds, stale, metrics_configured
+):
+    clock = datetime(2026, 12, 3, 14, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(sm, "datetime", Clock)
+    ran_at = clock - timedelta(hours=age)
     day = (ran_at.date() - timedelta(days=1)).isoformat()
     key = f"data/checks/{day}.json"
     report = {
@@ -1201,15 +1213,9 @@ async def test_compute_keeps_latest_nightly_report_when_metrics_are_unconfigured
         {"name": name, "ours": 0, "theirs": 0, "ok": True}
         for name in ("Paying people", "Revenue yesterday", "Outside accounts")
     )
-    report["checks"].append(
-        {
-            "name": "Voice seconds",
-            "ours": 300,
-            "theirs": None,
-            "ok": None,
-            "detail": "PostHog voice seconds unavailable",
-        }
-    )
+    uid = "user_test_voice_reset"
+    monkeypatch.setattr(spark_checks, "_RESET_SECONDS", {sha256(uid.encode()).hexdigest(): 30})
+    report["checks"].append(spark_checks.voice_seconds([{"user_id": uid, "voice_s": 300}], {uid: 10}))
     report["checks"].append(
         {
             "name": "Dev leak",
@@ -1228,14 +1234,39 @@ async def test_compute_keeps_latest_nightly_report_when_metrics_are_unconfigured
     monkeypatch.setattr(spark_store.settings, "ENVIRONMENT", "prod")
     monkeypatch.setattr(spark_store, "_client", lambda: s3)
     stub = {"columns": [], "results": [], "stubbed": True, "error": None}
-    with patch("core.services.posthog_admin.endpoint", AsyncMock(return_value=stub)):
-        data, state, _ = await sm.compute()
-    assert state == "partial"
+    advance_at = clock + timedelta(seconds=elapsed_seconds)
+
+    async def endpoint(*args, **kwargs):
+        nonlocal clock
+        clock = advance_at
+        return _ok([]) if metrics_configured else stub
+
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", endpoint)
+    data, state, _ = await sm.compute()
+    assert state == ("ok" if metrics_configured else "partial")
     assert data["checks"]["stale"] is stale
     assert data["checks"]["ran_at"] == report["ran_at"]
     assert data["checks"]["checks"][:1] == [{"name": "Voice cost yesterday", "ours": 3.7, "theirs": 4.1, "ok": False}]
-    assert data["checks"]["checks"][-2]["explanation"] == "PostHog voice seconds unavailable"
+    assert data["checks"]["checks"][-2]["explanation"] == "PostHog voice history does not cover a recorded trial reset."
     assert data["checks"]["checks"][-1]["explanation"] == (
         "Shared PostHog project contains 3 Spark events tagged outside prod and 1 with no environment."
     )
     s3.get_object.assert_called_once_with(Bucket="lightbulb-prod-spark-store", Key=key)
+
+
+@pytest.mark.asyncio
+async def test_compute_reads_s3_on_an_executor_separate_from_dynamodb(monkeypatch):
+    default_thread = await asyncio.to_thread(current_thread)
+    reader_threads = []
+
+    def paginator(*args):
+        reader_threads.append(current_thread())
+        return Mock(paginate=Mock(return_value=[]))
+
+    s3 = Mock(get_paginator=paginator)
+    monkeypatch.setattr(spark_store.settings, "ENVIRONMENT", "prod")
+    monkeypatch.setattr(spark_store, "_client", lambda: s3)
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", AsyncMock(return_value=_ok([])))
+    data, _, _ = await sm.compute()
+    assert data["checks"]["stale"] is True
+    assert len(reader_threads) == 1 and reader_threads[0] is not default_thread

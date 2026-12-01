@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 from core.config import settings
@@ -31,8 +32,7 @@ _UNAVAILABLE_SOURCES = frozenset(
 )
 _EXACT_EXPLANATIONS = frozenset(
     {
-        "PostHog has no observed account creation baseline.",
-        "PostHog account creation history has no verified rollout baseline.",
+        "PostHog voice history does not cover a recorded trial reset.",
         "PostHog payments and Stripe paid invoices or refunds differ before netting.",
         "DynamoDB and PostHog outside account identities differ after applying the rollout baseline.",
         "Voice session billing cannot be assigned to a UTC day.",
@@ -42,11 +42,10 @@ _EXACT_EXPLANATIONS = frozenset(
 _AGGREGATE_EXPLANATIONS = re.compile(
     r"(?:[0-9,]+ voice closes? lacked pricing from reported GPT-Live usage\."
     r"|DynamoDB and PostHog voice seconds differ for [0-9,]+ current Spark accounts after resets\."
-    r"|DynamoDB vs PostHog for current Spark accounts, including team\. Removed [0-9,]+ reset seconds from PostHog\."
-    r"|DynamoDB vs PostHog current outside accounts\. Included [0-9,]+ accounts predating observed creation events\."
     r"|Shared PostHog project contains [0-9,]+ Spark events tagged outside prod and [0-9,]+ with no environment\.)"
 )
 _MAX_BYTES = 16_384
+_READ_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="spark-checks-read")
 FRESH_FOR = timedelta(hours=36)
 
 
@@ -112,13 +111,13 @@ async def latest(now: datetime) -> dict | None:
         return None
     try:
         async with asyncio.timeout(4):
-            result = await asyncio.to_thread(_read_latest)
+            result = await asyncio.get_running_loop().run_in_executor(_READ_POOL, _read_latest)
         if result is None:
             return {"ran_at": None, "stale": True, "checks": []}
         stamp, checks = result
         if stamp > now:
             raise ValueError("nightly check timestamp is in the future")
-        return {"ran_at": stamp.isoformat(), "stale": now - stamp > FRESH_FOR, "checks": checks}
+        return {"ran_at": stamp.isoformat(), "checks": checks}
     except Exception as exc:  # noqa: BLE001
         logger.warning("Nightly Spark check report unavailable: %s", type(exc).__name__)
         return {"ran_at": None, "stale": True, "checks": [], "unavailable": True}

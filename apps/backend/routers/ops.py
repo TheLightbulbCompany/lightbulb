@@ -86,7 +86,9 @@ async def get_spark_traces(
             consent = await spark_people.trace_consent(user_id, include_team)
             if consent is None:
                 raise HTTPException(404, "Trace account unavailable")
-            result = await spark_people.traces(user_id, day, task, exact_upload=exact_upload == "1")
+            result = await spark_people.traces(
+                user_id, day, task, exact_upload=exact_upload == "1", cutoff_ns=consent.cutoff_ns
+            )
             if await spark_people.trace_consent(user_id, include_team) != consent:
                 raise HTTPException(404, "Trace account unavailable")
             return result

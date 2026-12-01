@@ -94,6 +94,7 @@ def _task_span(r: dict, trace: str) -> dict:
         spark__task_id=r["task_id"],
         spark__kind=r["kind"],
         spark__step_no=r["step_no"],
+        spark__collection_time_known=r.get("collection_time_known"),
         spark__source=r["source"],
         spark__automation_id=r["automation_id"],
         spark__text_kept=r["text_kept"],
@@ -132,6 +133,7 @@ def _step_span(r: dict, trace: str) -> dict:
         spark__task_id=r["task_id"],
         spark__kind=r["kind"],
         spark__step_no=r["step_no"],
+        spark__collection_time_known=r.get("collection_time_known"),
         spark__source=r["source"],
         spark__automation_id=r["automation_id"],
         spark__text_kept=r["text_kept"],
@@ -164,6 +166,7 @@ def _turn_span(r: dict, trace: str) -> dict:
         spark__session_id=r["session_id"],
         spark__task_id=r.get("task_id"),
         spark__role=r["role"],
+        spark__collection_time_known=True if voice else r.get("collection_time_known"),
         spark__source=r["source"],
     )
     s["status"] = {"code": UNSET}

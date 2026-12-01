@@ -228,9 +228,17 @@ async def _row(user_id: str) -> dict | None:
     return (await run_in_thread(get_table("users").get_item, Key={"user_id": user_id}, ConsistentRead=True)).get("Item")
 
 
-# Keep the consent version with a sample so a withdrawal followed by an opt-in
-# cannot make labels from a purged object eligible for reuse.
-TraceConsent = tuple[object, object]
+# The cached sample is valid only for the consent snapshot used to filter its traces.
+@dataclass(frozen=True)
+class TraceConsent:
+    created_at: object
+    choice_ns: int
+    withdrawal_ns: int
+
+    @property
+    def cutoff_ns(self) -> int:
+        # After a withdrawal, exclude collection during the off interval too.
+        return self.choice_ns if self.withdrawal_ns else 0
 
 
 async def trace_consent(user_id: str, include_team: bool) -> TraceConsent | None:
@@ -239,7 +247,11 @@ async def trace_consent(user_id: str, include_team: bool) -> TraceConsent | None
         return None
     if not include_team and spark_accounts.is_team(user_id, email=row.get("email") or ""):
         return None
-    return row.get("created_at"), row.get("os_analytics_at")
+    choice = int(row.get("os_analytics_at", 0))
+    withdrawal = int(row.get("os_analytics_withdrawn_at", 0))
+    if withdrawal and choice <= withdrawal:
+        return None
+    return TraceConsent(row.get("created_at"), choice, withdrawal)
 
 
 async def trace_visible(user_id: str, include_team: bool) -> bool:
@@ -395,7 +407,7 @@ def _task(root: dict, spans: list[dict]) -> dict:
     }
 
 
-def parse_object(raw: bytes, object_id: str) -> list[dict]:
+def parse_object(raw: bytes, object_id: str, cutoff_ns: int = 0) -> list[dict]:
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
             body = stream.read(MAX_BYTES + 1)
@@ -413,18 +425,31 @@ def parse_object(raw: bytes, object_id: str) -> list[dict]:
             ]
             if not spans:
                 raise ValueError("empty export")
+            # Older exports can contain upload-time fallbacks indistinguishable from collection times.
+            # After a withdrawal, require provenance for every span in the returned trace.
             tasks.extend(
                 _task(span, spans)
                 for span in spans
-                if span["name"] == "invoke_agent spark" and not span.get("parentSpanId")
+                if span["name"] == "invoke_agent spark"
+                and not span.get("parentSpanId")
+                and (
+                    not cutoff_ns
+                    or all(
+                        _fields(part.get("attributes", [])).get("spark.collection_time_known", {}).get("boolValue")
+                        is True
+                        and int(part["startTimeUnixNano"]) > cutoff_ns
+                        for part in spans
+                        if part["traceId"] == span["traceId"]
+                    )
+                )
             )
         return tasks
     except (OSError, EOFError, zlib.error, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         # Object keys have UUIDs, since a corrupt body cannot supply a task ID.
-        return [{"task_id": object_id, "error": "unreadable"}]
+        return [] if cutoff_ns else [{"task_id": object_id, "error": "unreadable"}]
 
 
-def _read_object(key: str) -> list[dict]:
+def _read_object(key: str, cutoff_ns: int = 0) -> list[dict]:
     object_id = key.rsplit("/", 1)[-1].removesuffix(".jsonl.gz")
     try:
         response = spark_store._client().get_object(Bucket=spark_store.store_bucket(), Key=key)
@@ -432,13 +457,13 @@ def _read_object(key: str) -> list[dict]:
             raw = stream.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError("invalid trace size")
-        return parse_object(raw, object_id)
+        return parse_object(raw, object_id, cutoff_ns)
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "NoSuchKey":
             raise
-        return [{"task_id": object_id, "error": "missing"}]
+        return [] if cutoff_ns else [{"task_id": object_id, "error": "missing"}]
     except ValueError:
-        return [{"task_id": object_id, "error": "unreadable"}]
+        return [] if cutoff_ns else [{"task_id": object_id, "error": "unreadable"}]
 
 
 def _list(prefix: str, limit: int, **options) -> dict:
@@ -451,12 +476,19 @@ async def _list_async(prefix: str, limit: int, **options) -> dict:
     return await asyncio.get_running_loop().run_in_executor(_READ_POOL, lambda: _list(prefix, limit, **options))
 
 
-async def _read_keys(keys: list[str], *, summaries: bool = False, selected: str | None = None) -> list[dict]:
+async def _read_keys(
+    keys: list[str], *, summaries: bool = False, selected: str | None = None, cutoffs: dict[str, int] | None = None
+) -> list[dict]:
     loop = asyncio.get_running_loop()
     tasks = {}
     for offset in range(0, len(keys), 10):
         batch_keys = keys[offset : offset + 10]
-        batch = await asyncio.gather(*(loop.run_in_executor(_READ_POOL, _read_object, key) for key in batch_keys))
+        batch = await asyncio.gather(
+            *(
+                loop.run_in_executor(_READ_POOL, _read_object, key, (cutoffs or {}).get(key.split("/")[2], 0))
+                for key in batch_keys
+            )
+        )
         for key, items in zip(batch_keys, batch):
             for task in items:
                 task_id = task["task_id"]
@@ -473,7 +505,9 @@ async def _read_keys(keys: list[str], *, summaries: bool = False, selected: str 
     return sorted((task for _, task in tasks.values()), key=lambda task: task.get("started", ""), reverse=True)
 
 
-async def traces(user_id: str, day: str, selected: str | None = None, *, exact_upload: bool = False) -> dict:
+async def traces(
+    user_id: str, day: str, selected: str | None = None, *, exact_upload: bool = False, cutoff_ns: int = 0
+) -> dict:
     anchor = date.fromisoformat(day)
     days = [anchor]
     if selected and not exact_upload:
@@ -492,7 +526,9 @@ async def traces(user_id: str, day: str, selected: str | None = None, *, exact_u
         for item in group
         if item is not None
     ]
-    tasks = await _read_keys(keys[:OBJECTS], summaries=selected is None, selected=selected)
+    tasks = await _read_keys(
+        keys[:OBJECTS], summaries=selected is None, selected=selected, cutoffs={user_id: cutoff_ns}
+    )
     partial = (
         len(keys) > OBJECTS
         or len(tasks) > OBJECTS
@@ -591,7 +627,10 @@ async def top_tools(include_team: bool) -> dict:
             datetime.now(UTC).date(), include_team, cached.resume if cached else None
         )
         consent = await _sample_consent({key.split("/")[2] for key in keys}, include_team)
-        tasks = await _read_keys([key for key in keys if key.split("/")[2] in consent])
+        tasks = await _read_keys(
+            [key for key in keys if key.split("/")[2] in consent],
+            cutoffs={user_id: version.cutoff_ns for user_id, version in consent.items()},
+        )
         if await _sample_consent(set(consent), include_team) != consent:
             return {"tools": [], "partial": True}
 

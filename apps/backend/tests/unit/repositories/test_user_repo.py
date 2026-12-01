@@ -86,7 +86,8 @@ async def test_delete(dynamodb_table):
     await user_repo.put("user_del")
     await user_repo.delete("user_del")
     item = await user_repo.get("user_del")
-    assert item is None
+    assert set(item) == {"user_id", "os_deleted_at", "clerk_deleted"}
+    assert item["clerk_deleted"] is True
 
 
 @pytest.mark.asyncio

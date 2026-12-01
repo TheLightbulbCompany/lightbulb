@@ -129,6 +129,10 @@ def _ms(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _DAY_MS else None
 
 
+def _collection_time_known(client_ms: object, now_us: int) -> bool:
+    return type(client_ms) is int and _SINCE_2020_MS <= client_ms <= now_us // 1000
+
+
 def _ts(client_ms: object, now_us: int, default: int) -> int:
     """Epoch microseconds, never later than the server's clock: deletion by time must not miss a row because a
     client clock runs fast. A missing or absurd (before 2020) client time is `default`."""
@@ -178,6 +182,7 @@ def log_rows(user_id: str, install_id: str, body: dict, scope: str, now_us: int,
             {
                 "row_id": str(uuid.uuid5(spark_events.NS, f"{user_id}:{install_id}:{ln['id']}")),
                 "ts": _ts(ln.get("at"), now_us, now_us),
+                "collection_time_known": _collection_time_known(ln.get("at"), now_us),
                 "user_id": user_id,
                 "session_id": _pat(ln.get("sessionId"), _SESSION),
                 "task_id": _pat(ln.get("taskId"), spark_events.TASK_ID),
@@ -214,6 +219,7 @@ def log_rows(user_id: str, install_id: str, body: dict, scope: str, now_us: int,
         row(
             0,
             ts=started,
+            collection_time_known=_collection_time_known(t.get("createdAt"), now_us),
             kind="task",
             input=_fit(t.get("request"), LOG_TEXT_MAX, keep_end=True) if keep else None,
             result=_fit(t.get("answer"), LOG_TEXT_MAX) if keep else None,
@@ -241,6 +247,7 @@ def log_rows(user_id: str, install_id: str, body: dict, scope: str, now_us: int,
             row(
                 n,
                 ts=_ts(st.get("at"), now_us, started),
+                collection_time_known=_collection_time_known(st.get("at"), now_us),
                 kind=st["kind"],
                 tool=_pat(st.get("tool"), _LABEL),
                 app=scrub(st["app"][:48]) if isinstance(st.get("app"), str) and st["app"] else None,

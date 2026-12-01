@@ -209,8 +209,10 @@ def test_person_trace_lookup_passes_exact_task_and_team_selection(app, client, m
 
     _as_admin(app)
     monkeypatch.setattr("core.auth.settings.PLATFORM_ADMIN_USER_IDS", "user_admin")
-    consent = (None, 1)
-    eligibility = AsyncMock(side_effect=[None, consent, consent, consent, None, consent, (None, 3)])
+    consent = spark_people.TraceConsent(None, 2, 1)
+    eligibility = AsyncMock(
+        side_effect=[None, consent, consent, consent, None, consent, spark_people.TraceConsent(None, 3, 1)]
+    )
     traces = AsyncMock(return_value={"tasks": [], "partial": True})
     monkeypatch.setattr(spark_people, "trace_consent", eligibility)
     monkeypatch.setattr(spark_people, "traces", traces)
@@ -223,7 +225,7 @@ def test_person_trace_lookup_passes_exact_task_and_team_selection(app, client, m
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "private, no-store"
     assert response.json() == {"tasks": [], "partial": True}
-    traces.assert_awaited_once_with("user_Test", "2026-11-30", "dlg_sample", exact_upload=True)
+    traces.assert_awaited_once_with("user_Test", "2026-11-30", "dlg_sample", exact_upload=True, cutoff_ns=2)
     assert client.get(f"{url}&team=1", headers=headers).status_code == 404
     assert client.get(f"{url}&team=1", headers=headers).status_code == 404
     assert traces.await_count == 3

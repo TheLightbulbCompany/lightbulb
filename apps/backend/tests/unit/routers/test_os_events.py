@@ -844,8 +844,10 @@ async def test_a_failing_mark_never_fails_the_event(ph, ddb, monkeypatch):
 # --- webhook redelivery -----------------------------------------------------------------------------------
 
 
-async def test_redelivered_user_created_after_user_deleted_does_not_restore_the_row(ph, ddb, monkeypatch):
+async def test_clerk_tombstone_blocks_stale_sessions_and_late_creation(ph, ddb, monkeypatch):
+    from core.observability import spark_store
     from core.services import posthog_admin
+    from core.services.ops import spark_people
     from routers import webhooks
 
     boto3.client("dynamodb", region_name="us-east-1").create_table(
@@ -873,9 +875,16 @@ async def test_redelivered_user_created_after_user_deleted_does_not_restore_the_
     await post("msg_c", created)
     assert "Item" in ddb.get_item(Key={"user_id": "user_a"})
     await post("msg_d", {"type": "user.deleted", "data": {"id": "user_a"}})
-    assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
-    assert (await post("msg_c", created)) == {"status": "duplicate"}  # the same delivery again
-    assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
+    # The session was authenticated before the Clerk deletion.
+    assert (await req("GET", "/os/account", A)).status_code == 403
+    assert not await spark_store.allowed(A.user_id)
+    for team in (False, True):
+        assert not await spark_people.trace_visible(A.user_id, team)
+    assert (await post("msg_c", created)) == {"status": "duplicate"}
+    await post("msg_c_late", created)
+    tombstone = ddb.get_item(Key={"user_id": "user_a"}, ConsistentRead=True)["Item"]
+    assert set(tombstone) == {"user_id", "os_deleted_at", "clerk_deleted"}
+    assert tombstone["clerk_deleted"] is True
 
 
 @pytest.fixture(autouse=True)

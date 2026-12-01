@@ -70,7 +70,9 @@ async def test_trace_listing_is_person_and_day_scoped_and_capped(monkeypatch):
     monkeypatch.setattr(spark_people, "_read_keys", read_objects)
     assert await spark_people.traces("user_Test", "2026-11-30") == {"tasks": [], "partial": True}
     list_objects.assert_called_once_with("data/traces/user_Test/2026-11-30/", 200)
-    read_objects.assert_awaited_once_with(["data/traces/user_Test/2026-11-30/trace-key"], summaries=True, selected=None)
+    read_objects.assert_awaited_once_with(
+        ["data/traces/user_Test/2026-11-30/trace-key"], summaries=True, selected=None, cutoffs={"user_Test": 0}
+    )
 
 
 async def test_tool_usage_counts_tool_steps_and_caches_the_capped_sample(monkeypatch):
@@ -99,7 +101,7 @@ async def test_tool_usage_counts_tool_steps_and_caches_the_capped_sample(monkeyp
             "partial": True,
         }
     recent.assert_awaited_once()
-    read.assert_awaited_once_with([key])
+    read.assert_awaited_once_with([key], cutoffs={"user_Test": 0})
 
 
 @pytest.mark.parametrize("include_team", [False, True])
@@ -123,7 +125,7 @@ async def test_tool_sample_and_cache_respect_live_eligibility(monkeypatch, inclu
     async def account(user_id):
         return row if user_id == "user_Test" else None
 
-    async def read_keys(keys):
+    async def read_keys(keys, *, cutoffs):
         return [{"spans": [{"kind": "tool", "tool": "open_app"}]}] if keys else []
 
     read = AsyncMock(side_effect=read_keys)
@@ -133,7 +135,7 @@ async def test_tool_sample_and_cache_respect_live_eligibility(monkeypatch, inclu
     monkeypatch.setattr(spark_people, "_tool_cache", {})
 
     assert (await spark_people.top_tools(include_team))["tools"] == [{"name": "open_app", "count": 1}]
-    read.assert_awaited_once_with([f"{person}{today}/trace"])
+    read.assert_awaited_once_with([f"{person}{today}/trace"], cutoffs={"user_Test": 0})
     assert missing not in listed
 
     row = revoked
@@ -157,6 +159,61 @@ async def test_tool_cache_resamples_after_consent_changes_between_requests(monke
     assert (await spark_people.top_tools(True))["tools"] == [{"name": "old_tool", "count": 1}]
     row["os_analytics_at"] = 3  # opted out, the purge ran, and they opted back in
     assert (await spark_people.top_tools(True))["tools"] == []
+
+
+@pytest.mark.parametrize("include_team", [False, True])
+async def test_trace_reads_and_cached_sample_exclude_pre_consent_and_uncertain_uploads(monkeypatch, include_team):
+    user = "user_Test"
+    day = "2026-11-30"
+    prefix = f"data/traces/{user}/{day}/"
+    start = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()) * 1000
+    row = {"user_id": user, "os_analytics_at": start * 1_000_000}
+
+    def upload(task_id, created, step_at, *, legacy=False):
+        task = {
+            "id": task_id,
+            "status": "failed",
+            "request": task_id,
+            "steps": [{"kind": "tool", "tool": task_id, "at": step_at}],
+        }
+        if created is not None:
+            task["createdAt"] = created
+        turns, steps = spark_store.log_rows(user, "fixture", {"task": task}, "all", (start + 5000) * 1000, {})
+        if legacy:
+            for step in steps:
+                step.pop("collection_time_known", None)
+        return gzip.compress(json.dumps(spark_traces.to_otlp(turns, steps)[0]).encode())
+
+    objects = {
+        prefix + "old": upload("dlg_0000000001", start + 100, start + 200),
+        prefix + "disabled": upload("dlg_0000000002", start + 1500, start + 1600),
+        prefix + "uncertain": upload("dlg_0000000003", None, start + 3100),
+        prefix + "fresh": upload("dlg_0000000004", start + 3000, start + 3100),
+        prefix + "old-step": upload("dlg_0000000005", start + 3000, start + 100),
+        prefix + "legacy": upload("dlg_0000000006", start + 3000, start + 3100, legacy=True),
+    }
+    files = [{"Key": key, "LastModified": datetime.now(timezone.utc)} for key in objects]
+    client = Mock()
+    client.list_objects_v2.return_value = {"Contents": files}
+    client.get_object.side_effect = lambda **args: {"Body": BytesIO(objects[args["Key"]])}
+    monkeypatch.setattr(spark_store, "_client", lambda: client)
+    monkeypatch.setattr(spark_people, "_row", AsyncMock(return_value=row))
+    monkeypatch.setattr(spark_people, "_recent_keys", AsyncMock(return_value=(list(objects), False, None)))
+    monkeypatch.setattr(spark_people, "_tool_cache", {})
+
+    assert len((await spark_people.top_tools(include_team))["tools"]) == len(objects)
+    row.update(os_analytics_withdrawn_at=(start + 1000) * 1_000_000, os_analytics_at=(start + 2000) * 1_000_000)
+    expected = [{"name": "dlg_0000000004", "count": 1}]
+    assert (await spark_people.top_tools(include_team))["tools"] == expected
+    client.get_object.reset_mock()
+    assert (await spark_people.top_tools(include_team))["tools"] == expected
+    client.get_object.assert_not_called()
+
+    consent = await spark_people.trace_consent(user, include_team)
+    result = await spark_people.traces(user, day, cutoff_ns=consent.cutoff_ns)
+    assert [task["task_id"] for task in result["tasks"]] == ["dlg_0000000004"]
+    result = await spark_people.traces(user, day, "dlg_0000000001", exact_upload=True, cutoff_ns=consent.cutoff_ns)
+    assert result["tasks"] == []
 
 
 async def test_person_events_use_the_environment_and_bind_the_cursor(monkeypatch):
@@ -225,7 +282,9 @@ async def test_exact_trace_uses_upload_day_and_does_not_return_other_task_detail
     }
     monkeypatch.setattr(spark_people, "_list", lambda path, limit: files.get(path, {}))
     monkeypatch.setattr(
-        spark_people, "_read_object", lambda key: [trace if key == match_key else {**trace, "task_id": "dlg_other"}]
+        spark_people,
+        "_read_object",
+        lambda key, cutoff_ns: [trace if key == match_key else {**trace, "task_id": "dlg_other"}],
     )
 
     assert await spark_people.traces("user_Test", day, "dlg_match") == {
@@ -255,7 +314,7 @@ async def test_listed_trace_reopens_with_busy_nearby_partitions(monkeypatch):
         }
     )
 
-    def read(key):
+    def read(key, cutoff_ns):
         _, upload_day, index = key.rsplit("/", 2)
         return [
             {
@@ -297,7 +356,9 @@ async def test_trace_survives_a_file_deleted_after_listing(monkeypatch):
 
     client.get_object.side_effect = get_object
     monkeypatch.setattr(spark_people.spark_store, "_client", lambda: client)
-    monkeypatch.setattr(spark_people, "parse_object", lambda raw, obj: [{"task_id": "task_kept", "spans": []}])
+    monkeypatch.setattr(
+        spark_people, "parse_object", lambda raw, obj, cutoff_ns: [{"task_id": "task_kept", "spans": []}]
+    )
 
     result = await spark_people.traces("user_Test", day, "task_kept", exact_upload=True)
     assert {task["task_id"]: task.get("error") for task in result["tasks"]} == {

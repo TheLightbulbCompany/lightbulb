@@ -114,6 +114,20 @@ class VoiceSessionStatus(BaseModel):
 _DEFAULTS = {":trial": "os_trial_ends_at", ":now": "os_created_at", ":created": "created_at", ":e": "email"}
 
 
+async def _update_account(user_id: str, **kwargs) -> dict:
+    try:
+        return await run_in_thread(
+            _table().update_item,
+            Key={"user_id": user_id},
+            ConditionExpression="attribute_not_exists(clerk_deleted)",
+            **kwargs,
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        raise HTTPException(status_code=403, detail="account_deleted") from None
+
+
 async def _account(auth: AuthContext, now: int) -> dict:
     """The person's users row, creating their Spark account (a trial that starts at their first conversation) in the same
     single write every read makes: `if_not_exists` makes concurrent first reads agree, and a later read never
@@ -123,9 +137,8 @@ async def _account(auth: AuthContext, now: int) -> dict:
     if auth.email:
         values[":e"] = auth.email
     sets = [f"{_DEFAULTS[k]} = if_not_exists({_DEFAULTS[k]}, {k})" for k in values]
-    written = await run_in_thread(
-        _table().update_item,
-        Key={"user_id": auth.user_id},
+    written = await _update_account(
+        auth.user_id,
         UpdateExpression="SET " + ", ".join(sets),
         ExpressionAttributeValues=values,
         ReturnValues="ALL_OLD",
@@ -135,9 +148,8 @@ async def _account(auth: AuthContext, now: int) -> dict:
     if "os_created_at" not in old:
         if "os_deleted_at" in old:  # a deleted Spark account comes back with its trial already over
             row["os_trial_ends_at"] = now
-            await run_in_thread(
-                _table().update_item,
-                Key={"user_id": auth.user_id},
+            await _update_account(
+                auth.user_id,
                 UpdateExpression="SET os_trial_ends_at = :now",
                 ExpressionAttributeValues={":now": now},
             )

@@ -1,10 +1,10 @@
 """User repository -- DynamoDB operations for the users table."""
 
-import logging
+import time
+
+from botocore.exceptions import ClientError
 
 from core.dynamodb import get_table, run_in_thread, utc_now_iso
-
-logger = logging.getLogger(__name__)
 
 
 def _get_table():
@@ -17,7 +17,7 @@ async def get(user_id: str) -> dict | None:
     return response.get("Item")
 
 
-async def put(user_id: str, email: str | None = None) -> dict:
+async def put(user_id: str, email: str | None = None) -> dict | None:
     """Persist a users-table row.
 
     ``email`` is optional; the Clerk ``user.created`` webhook supplies it.
@@ -33,16 +33,25 @@ async def put(user_id: str, email: str | None = None) -> dict:
     if email:
         sets.append("email = :e")
         values[":e"] = email
-    got = await run_in_thread(
-        table.update_item,
-        Key={"user_id": user_id},
-        UpdateExpression="SET " + ", ".join(sets),
-        ExpressionAttributeValues=values,
-        ReturnValues="ALL_NEW",
-    )
+    try:
+        got = await run_in_thread(
+            table.update_item,
+            Key={"user_id": user_id},
+            UpdateExpression="SET " + ", ".join(sets),
+            ConditionExpression="attribute_not_exists(clerk_deleted)",
+            ExpressionAttributeValues=values,
+            ReturnValues="ALL_NEW",
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return None  # A delayed user.created cannot restore a deleted Clerk identity.
     return got["Attributes"]
 
 
 async def delete(user_id: str) -> None:
-    table = _get_table()
-    await run_in_thread(table.delete_item, Key={"user_id": user_id})
+    """Replace the deleted Clerk identity with a durable, data-free revocation marker."""
+    await run_in_thread(
+        _get_table().put_item,
+        Item={"user_id": user_id, "os_deleted_at": int(time.time()), "clerk_deleted": True},
+    )

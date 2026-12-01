@@ -179,8 +179,6 @@ export interface SparkData {
     w4: Kn | null;
   }[];
   success: {
-    weekly: { week: string; partial: boolean; platform: string; success: Kn }[];
-    by_version: { key: string; success: Kn }[];
     by_provider: { key: string; success: Kn }[];
     failed_reasons: { key: string; count: number }[];
     problem_kinds: { key: string; count: number }[];

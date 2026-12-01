@@ -100,12 +100,6 @@ it.each([
   expect(screen.getByText(second)).toBeTruthy();
 });
 
-it("keeps Brains when another reliability query fails", async () => {
-  await renderUsage(usage, ["success"], ["success_weekly"]);
-
-  expect(screen.getByRole("cell", { name: "Example" })).toBeTruthy();
-});
-
 it("explains that comebacks count people returning after a gap", async () => {
   await renderUsage(usage);
 

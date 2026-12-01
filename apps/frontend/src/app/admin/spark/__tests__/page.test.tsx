@@ -23,7 +23,7 @@ vi.mock(import("../sections"), async (importOriginal) => {
   return {
     ...(await importOriginal()),
     ...Object.fromEntries(
-      ["Cohorts", "Headline", "Invites", "People", "Reliability", "Setup", "Signals", "Sources"].map((n) => [n, stub(n)]),
+      ["Cohorts", "Headline", "Invites", "People"].map((n) => [n, stub(n)]),
     ),
   };
 });

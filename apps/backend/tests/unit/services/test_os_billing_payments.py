@@ -61,8 +61,21 @@ def test_invoice_for_another_product_has_no_handler():
 
 
 @pytest.mark.asyncio
-async def test_paid_invoice_resolves_metadata_from_its_subscription(monkeypatch, capture):
-    retrieve = Mock(return_value={"metadata": {"product": "spark", "user_id": "user_from_sub"}})
+@pytest.mark.parametrize(
+    ("metadata", "line_users", "has_more", "expected_user"),
+    [
+        ({"product": "spark", "user_id": "user_from_sub"}, ["user_from_line"], False, "user_from_sub"),
+        ({"unrelated": "metadata"}, ["user_from_line", "user_from_line"], False, "user_from_line"),
+        ({"product": "other"}, ["user_from_line"], False, None),
+        ({"user_id": "user_from_sub"}, ["user_from_line"], False, None),
+        ({}, ["user_from_line", "user_conflict"], False, None),
+        ({}, ["user_from_line"], True, None),
+    ],
+)
+async def test_paid_invoice_resolves_spark_ownership(
+    monkeypatch, capture, metadata, line_users, has_more, expected_user
+):
+    retrieve = Mock(return_value={"metadata": metadata})
     monkeypatch.setattr("stripe.Subscription.retrieve", retrieve)
     event = payment_event(
         "invoice.paid",
@@ -71,7 +84,10 @@ async def test_paid_invoice_resolves_metadata_from_its_subscription(monkeypatch,
             "currency": "usd",
             "amount_paid": 2000,
             "subscription": "sub_spark",
-            "lines": {"data": [{"metadata": {"product": "spark", "user_id": "user_from_line"}}]},
+            "lines": {
+                "data": [{"metadata": {"product": "spark", "user_id": user}} for user in line_users],
+                "has_more": has_more,
+            },
         },
     )
 
@@ -79,8 +95,11 @@ async def test_paid_invoice_resolves_metadata_from_its_subscription(monkeypatch,
     assert handler is os_billing.record_payment
     await handler(event)
 
+    if expected_user is None:
+        capture.assert_not_called()
+        return
     capture.assert_called_once_with(
-        "user_from_sub",
+        expected_user,
         "payment_succeeded",
         "in_legacy",
         {"amount_usd": 20.0, "interval": "month"},

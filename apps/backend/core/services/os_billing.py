@@ -321,8 +321,22 @@ def _spark_user(metadata: dict) -> str | None:
     return None
 
 
-def _invoice_identity(invoice: dict) -> tuple[str | None, str | None]:
-    """Return the Spark user from Stripe's snapshot, or the subscription ID to look up."""
+def _invoice_line_user(invoice: dict) -> str | None:
+    lines = invoice.get("lines") or {}
+    if lines.get("has_more"):
+        return None
+    users = set()
+    for line in lines.get("data") or []:
+        metadata = line.get("metadata") or {}
+        if user_id := _spark_user(metadata):
+            users.add(user_id)
+        elif metadata.get("product") or metadata.get("user_id"):
+            return None
+    return users.pop() if len(users) == 1 else None
+
+
+def _invoice_identity(invoice: dict) -> tuple[str | None, str | None, str | None]:
+    """Return the snapshot user, subscription to look up, and eligible line fallback."""
     details = (invoice.get("parent") or {}).get("subscription_details") or invoice.get("subscription_details") or {}
     subscription = details.get("subscription") or invoice.get("subscription")
     metadata = details.get("metadata") or {}
@@ -330,23 +344,21 @@ def _invoice_identity(invoice: dict) -> tuple[str | None, str | None]:
         metadata = metadata or subscription.get("metadata") or {}
         subscription = subscription.get("id")
     if metadata.get("product") and metadata["product"] != "spark":
-        return None, None
+        return None, None, None
     if user_id := _spark_user(metadata):
-        return user_id, None
-    if subscription:
-        return None, subscription
-    for line in (invoice.get("lines") or {}).get("data") or []:
-        if user_id := _spark_user(line.get("metadata") or {}):
-            return user_id, None
-    return None, None
+        return user_id, None, None
+    line_user = _invoice_line_user(invoice) if not metadata.get("user_id") else None
+    return None, subscription, line_user
 
 
 async def _invoice_user(invoice: dict) -> str | None:
-    user_id, subscription = _invoice_identity(invoice)
+    user_id, subscription, line_user = _invoice_identity(invoice)
     if subscription:
         sub = await run_in_thread(stripe.Subscription.retrieve, subscription, api_key=settings.STRIPE_SECRET_KEY)
-        return _spark_user(sub.get("metadata") or {})
-    return user_id
+        metadata = sub.get("metadata") or {}
+        if metadata.get("user_id") or (metadata.get("product") and metadata["product"] != "spark"):
+            return _spark_user(metadata)
+    return user_id or line_user
 
 
 def stripe_handler(event: dict):

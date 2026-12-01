@@ -36,8 +36,8 @@ VALID = {
     "onboarding_completed": {"skipped_sign_in": False, "seconds_total": 120},
     "first_conversation": {},
     "task_started": {"task_id": TASK_ID, "source": "voice", "talk_kind": "none"},
-    "task_completed": {"task_id": TASK_ID, "source": "typed", "seconds_bucket": "lt30"},
-    "task_failed": {"task_id": TASK_ID, "reason": "unreachable"},
+    "task_completed": {"task_id": TASK_ID, "source": "typed", "seconds_bucket": "lt30", "provider": "claude"},
+    "task_failed": {"task_id": TASK_ID, "reason": "unreachable", "source": "automation", "provider": "chatgpt"},
     "analytics_optout_set": {"on": False},
     "onboarding_step": {"step": "say_hi", "action": "skipped"},
     "brain_signin_failed": {"provider": "claude", "reason": "no_plan"},
@@ -183,8 +183,8 @@ ENGINE_TABLE = {
     "referral_link_copied": [],
     "signin_completed": ["is_new_account", "method"],
     "signin_started": ["method"],
-    "task_completed": ["seconds_bucket", "source", "task_id"],
-    "task_failed": ["reason", "task_id"],
+    "task_completed": ["provider", "seconds_bucket", "source", "task_id"],
+    "task_failed": ["provider", "reason", "source", "task_id"],
     "task_started": ["source", "talk_kind", "task_id"],
     "update_installed": ["from_version", "to_version"],
     "upgrade_clicked": [],
@@ -251,7 +251,7 @@ def test_task_id_rejects_everything_else(v):
 
 @pytest.mark.parametrize("event", ["task_completed", "task_failed"])
 async def test_an_old_app_without_task_id_still_sends(event, ph, ddb):
-    props = {k: v for k, v in VALID[event].items() if k != "task_id"}
+    props = {"reason": "unreachable"} if event == "task_failed" else {"source": "typed", "seconds_bucket": "lt30"}
     assert (await send(event, props)).status_code == 204
     assert ph.named(event)[0]["properties"].keys() >= props.keys()
     assert "task_id" not in ph.named(event)[0]["properties"]

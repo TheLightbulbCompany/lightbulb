@@ -28,7 +28,7 @@ in Spark 2.1.6 source and was gone by 2.1.7. If a retained build still sends it,
 | `signin_started` | Mac starts a Clerk sign-in. The Windows hosted Clerk flow currently reports completion only. | `method` (`apple`, `google`, `email`) | None. The install funnel uses account identity. |
 | `signin_completed` | Mac and Windows observe a completed Clerk sign-in. iOS attempts to emit after sign-in, subject to its usage-data gate. | Desktop sends `method` and `is_new_account`; iOS attempts `method: email`. | None. The install funnel uses account identity. |
 | `brain_signin_started` | Desktop engine starts brain sign-in | `provider` (`chatgpt`, `claude`), `needed_download` (boolean) | None |
-| `brain_chosen` | Desktop engine changes the selected brain | `provider` (same enum) | Install funnel and task success by provider |
+| `brain_chosen` | Desktop engine changes the selected brain | `provider` (same enum) | Install funnel and legacy Usage brain breakdown |
 | `brain_signin_failed` | Desktop engine's brain sign-in fails | `provider`, `reason` (`signin`, `timeout`, `download`, `offline`, `space`, `no_plan`) | Setup brain sign-in failures |
 | `permission_prompted` | Mac requests a permission or Windows prompts for microphone access | `permission` (`microphone`, `accessibility`, `screen_recording`) | Setup permission prompts |
 | `permission_granted` | Desktop engine observes a transition to granted | `permission` (same enum) | Accessibility grant in the install funnel |
@@ -39,14 +39,14 @@ in Spark 2.1.6 source and was gone by 2.1.7. If a retained build still sends it,
 | `onboarding_completed` | Mac or Windows completes first run | `skipped_sign_in` (boolean), `seconds_total` (integer 0–86,400) | Install funnel |
 | `first_conversation` | Desktop engine observes its first qualifying conversation on an install, or iOS first goes live | None | None. Conversation metrics use voice-session ends and typed task starts. |
 | `task_started` | Desktop engine starts a delegation | `task_id` (engine delegation ID), `source` (`voice`, `typed`, `automation`), `talk_kind` (`hold`, `handsFree`, `typed`, `wakeWord`, `none`) | Typed conversations, task stop rate and tasks left hanging |
-| `task_completed` | Desktop engine completes a delegation | `task_id`, `source`, `seconds_bucket` (`lt10`, `lt30`, `lt120`, `lt600`, `gte600`) | Task success, doers, activation, retention, time to first task, active invitees and tasks left hanging |
-| `task_failed` | Desktop engine fails a delegation | `task_id`, `reason` (`auth`, `quota`, `rate`, `unreachable`, `signed_out`, `brain_timeout`, `other`) | Task success, failure reasons and tasks left hanging |
+| `task_completed` | Desktop engine completes a delegation | `task_id`, `source`, `provider` when known (`claude`, `chatgpt`), `seconds_bucket` (`lt10`, `lt30`, `lt120`, `lt600`, `gte600`) | Task success, doers, activation, retention, time to first task, active invitees and tasks left hanging |
+| `task_failed` | Desktop engine fails a delegation | `task_id`, `source`, `provider` when known (`claude`, `chatgpt`), `reason` (`auth`, `quota`, `rate`, `unreachable`, `signed_out`, `brain_timeout`, `other`) | Task success, failure reasons and tasks left hanging |
 | `task_stopped` | Desktop engine stops a delegation | `task_id`, `how` (`pressed`, `said`, `other`) | Stop rate by method and tasks left hanging |
 | `problem_raised` | Desktop engine raises a problem, once per kind per run | `kind` (protocol `ProblemKind`, constrained by the allow-list) | Problems by kind, installs with brain unavailable and crash signals |
 | `upgrade_clicked` | Desktop engine handles `account.open` for checkout | None | Trial upgrade clicks |
 | `manage_subscription_clicked` | Desktop engine handles `account.open` for the billing portal | None | None |
 | `referral_link_copied` | Mac or Windows account UI copies an invite | None | Invite link copies |
-| `update_installed` | Desktop engine first runs after a version change | `from_version`, `to_version` (release version strings) | Update signals |
+| `update_installed` | Desktop engine first runs after a version change | `from_version`, `to_version` (release version strings) | Update signals and versions in use |
 | `automation_fired` | Desktop engine records an automation run | `ok`, `brain` (booleans, with `brain` indicating a wake-brain action) | Automation run signals |
 | `feature_used` | Desktop engine first uses the feature that UTC day | `feature` (`automation_created`, `dictation`, `marks`) | Feature signals |
 | `suggestion_outcome` | Mac and Windows autocomplete close a displayed suggestion | `accepted` (boolean), `kind` (`grey`, `reply`), `source` (`message`, `thread`, `screen`, `clipboard`, `mind`, `memory`, `flow`, `work`, `none`) | None |

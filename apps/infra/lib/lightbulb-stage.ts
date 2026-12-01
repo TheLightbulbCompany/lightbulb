@@ -10,6 +10,7 @@ import { DnsStack } from "./stacks/dns-stack";
 import { NetworkStack } from "./stacks/network-stack";
 import { ObservabilityStack } from "./stacks/observability-stack";
 import { ServiceStack } from "./stacks/service-stack";
+import { SparkNightlyCheckStack } from "./stacks/spark-nightly-check-stack";
 import { SparkStoreStack } from "./stacks/spark-store-stack";
 import { tableName } from "./table-names";
 
@@ -63,7 +64,7 @@ export class LightbulbStage extends cdk.Stage {
 
     // ServiceStack grants by name (sparkStoreNames), so it does not wait on this stack; the dev
     // frontend deploy and prod promotion do.
-    new SparkStoreStack(this, `lightbulb-${env}-spark-store`, {
+    const sparkStore = new SparkStoreStack(this, `lightbulb-${env}-spark-store`, {
       stackName: `lightbulb-${env}-spark-store`,
       environment: env,
       kmsKey: auth.kmsKey,
@@ -118,6 +119,17 @@ export class LightbulbStage extends cdk.Stage {
     // BY NAME, so it must not start before the database stack has created them.
     // Without this the generated workflow drops database from service's `needs`.
     service.addDependency(database);
+
+    if (env === "prod") {
+      const nightlyCheck = new SparkNightlyCheckStack(this, "lightbulb-prod-spark-nightly-check", {
+        stackName: "lightbulb-prod-spark-nightly-check",
+        kmsKeyArn: auth.kmsKey.keyArn,
+        metricsEnvironment: service.sparkCheckEnvironment,
+        openaiAdminReady: Boolean(service.sparkCheckEnvironment.OPENAI_LIVE_PROJECT_ID),
+      });
+      nightlyCheck.addStackDependency(database);
+      nightlyCheck.addStackDependency(sparkStore);
+    }
 
     // ObservabilityStack — alarms, dashboard, canaries, account hardening
     const observability = new ObservabilityStack(

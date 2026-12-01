@@ -9,6 +9,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from core.observability import product_analytics
 
@@ -141,6 +142,9 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
 
 # Enforced for the server event families listed here. None keeps existing trusted properties as supplied.
 SERVER_EVENT_PROPERTIES: dict[str, dict[str, Callable[[object], bool] | None]] = {
+    "payment_succeeded": {"amount_usd": _nonnegative_amount, "interval": _enum("month")},
+    "payment_failed": {"amount_usd": _nonnegative_amount},
+    "refund_issued": {"amount_usd": _nonnegative_amount},
     "voice_session_ended": {
         "seconds": None,
         "kind": None,
@@ -198,10 +202,13 @@ def server_event(
     now: int = 0,
     set_once: dict | None = None,
     personless: bool = False,
+    *,
+    occurred_at: int | None = None,
 ) -> None:
     """One server-side Spark event on the person, with `facts(row, now)` set on them when a row is given.
     `key` makes the event uuid deterministic, so a retried request or a redelivered webhook is dropped by
-    PostHog. `set_once` goes on the person as `$set_once`. `personless` sends it under a fresh random distinct id
+    PostHog within the same UTC day. Set `occurred_at` to the source timestamp for events replayed on later days.
+    `set_once` goes on the person as `$set_once`. `personless` sends it under a fresh random distinct id
     with `$process_person_profile: false`, so it creates or changes no person (the key still sets the uuid).
     Never raises."""
     try:
@@ -216,6 +223,7 @@ def server_event(
             set_person=facts(row, now) if row is not None else None,
             set_once=set_once,
             event_uuid=str(uuid.uuid5(NS, f"{event}:{key}")),
+            timestamp=datetime.fromtimestamp(occurred_at, UTC) if occurred_at is not None else None,
         )
     except Exception:  # noqa: BLE001  analytics never fails the caller
         logger.warning("spark event %s not captured", event, exc_info=True)

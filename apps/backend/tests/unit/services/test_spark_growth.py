@@ -13,16 +13,27 @@ def test_reinstalls_and_unlinked_launches_are_distinct_and_only_first_payment_co
     launch = int(datetime.fromisoformat(LAUNCH).timestamp())
     later = int(datetime.fromisoformat(LATER).timestamp())
     installs = [
-        ["a", LAUNCH, None, None, LATER, "", "", '{"at":"2026-11-27T08:00:00Z","utm_source":"search"}', "friend"],
-        ["b", LATER, None, None, None, "", "", '{"at":"2026-11-30T08:00:00Z","utm_source":"later"}', "skipped"],
-        ["c", LAUNCH, LATER, LATER, None, "", "", "", "reddit"],
+        ["a", LAUNCH, None, None, LATER, "anon_a"],
+        ["b", LATER, None, None, None, "anon_b"],
+        ["c", LAUNCH, LATER, LATER, None, "anon_c"],
     ]
-    accounts = [{"user_id": "user_a", "os_install_ids": {"a", "b"}, "os_trial_started_at": launch + 1}]
+    channels = [
+        ["user_a", "touch", None, '{"at":"2026-11-27T08:00:00Z","utm_source":"search"}'],
+        ["user_b", "campaign", "2026-11-30T08:00:00Z", "too_late"],
+        ["b", "heard", "2026-11-30T08:00:00Z", "skipped"],
+        ["c", "heard", LATER, "reddit"],
+    ]
+    accounts = [
+        {"user_id": "user_a", "os_install_ids": {"a"}, "os_trial_started_at": launch + 1},
+        {"user_id": "user_b", "os_install_ids": {"b"}},
+    ]
     payments = [{"user_id": "user_a", "paid_at": later - 1}]
-    voices = [["user_a", LATER]]
+    voices = [["user_a", LATER], ["user_b", LATER]]
     web = [["browser", LAUNCH, "visit"], ["browser", LATER, "download"]]
 
-    result = spark_growth.derive(web, installs, CUTOFF, 7, accounts=accounts, payments=payments, voice=voices)
+    result = spark_growth.derive(
+        web, installs, CUTOFF, 7, accounts=accounts, payments=payments, voice=voices, attribution=channels
+    )
 
     assert [step["n"] for step in result["steps"]] == [1, 1, 3, 2, 1, 3, 1, 1]
     assert result["steps"][2]["of_prev"] is None
@@ -35,7 +46,29 @@ def test_reinstalls_and_unlinked_launches_are_distinct_and_only_first_payment_co
 def test_missing_sources_keep_available_stages():
     result = spark_growth.derive(None, [], CUTOFF, 30)
     assert [step["n"] for step in result["steps"]] == [None, None, 0, None, 0, None, None, None]
-    assert result["channels"] == []
+    assert result["channels"] is None
+
+
+def test_campaign_and_referral_are_bounded_at_launch_and_survey_at_cutoff():
+    installs = [
+        ["a", LAUNCH, None, None, None, "user_a"],
+        ["b", LAUNCH, None, None, None, "user_b"],
+        ["c", LAUNCH, None, None, None, "anonymous"],
+    ]
+    channels = [
+        ["user_a", "campaign", LAUNCH, "creator"],
+        ["user_a", "referral", LATER, "referral"],
+        ["user_b", "referral", LAUNCH, "referral"],
+        ["c", "heard", "2026-12-02T00:00:00Z", "newsletter"],
+    ]
+
+    result = spark_growth.derive(None, installs, CUTOFF, 7, accounts=[], attribution=channels)
+
+    assert result["channels"] == [
+        {"channel": "creator", "installs": 1},
+        {"channel": "referral", "installs": 1},
+        {"channel": "unknown", "installs": 1},
+    ]
 
 
 def test_source_coverage_has_an_independent_lower_edge():

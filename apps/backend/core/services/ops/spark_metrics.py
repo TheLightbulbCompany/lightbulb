@@ -69,6 +69,7 @@ QUERY_KEYS: dict[str, tuple[str, ...]] = {
     "growth_web": (),  # Growth reports availability per step.
     "growth_installs": (),
     "growth_voice": (),
+    "growth_channels": (),
     "voice_monthly": ("money",),
     "voice_cost": (),  # Money exposes availability for each source separately.
     "subs": ("money",),
@@ -941,8 +942,11 @@ async def _refresh_posthog(
                 return late
             # Reaching the explicit SQL limit can hide activity and make a returning person look new.
             if not result["error"]:
-                if n in spark_growth.ROW_CAP and len(result["results"]) >= spark_growth.ROW_CAP[n]:
-                    return {**result, "error": "growth row limit reached"}
+                if n in spark_growth.ROW_CAP and not result["stubbed"]:
+                    if len(result["results"]) >= spark_growth.ROW_CAP[n]:
+                        return {**result, "error": "growth row limit reached"}
+                    if _computed_at(result) is None:
+                        return {**result, "error": "computation timestamp unavailable"}
                 if n == "conversations" and len(result["results"]) >= CONVERSATION_CAP:
                     return {**result, "error": "conversation row limit reached"}
                 if n == "voice_cost" and len(result["results"]) >= VOICE_COST_CAP:
@@ -1047,11 +1051,15 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
                 not hashes or sha256(uid.encode()).hexdigest() not in hashes
             )
 
-        stripe = spark_money.StripeFacts(
-            [row for row in stripe.subscriptions if external(row)],
-            [row for row in stripe.invoices if external(row)],
-            [row for row in stripe.refunds if external(row)],
-            tuple(row for row in stripe.first_payments if external(row)),
+        stripe = stripe._replace(
+            subscriptions=[row for row in stripe.subscriptions if external(row)],
+            invoices=[row for row in stripe.invoices if external(row)],
+            refunds=[row for row in stripe.refunds if external(row)],
+            first_payments=(
+                tuple(row for row in stripe.first_payments if external(row))
+                if stripe.first_payments is not None
+                else None
+            ),
         )
 
     failures = {n: r["error"] or "not configured" for n, r in results.items() if r["error"] or r["stubbed"]}
@@ -1091,13 +1099,23 @@ async def _refresh_payload(include_team: bool, days: int, now: datetime, deadlin
             errors.append({"domain": f"posthog:{name}", "reason": "window coverage unavailable"})
         return None
 
+    payments = None
+    if stripe is not None:
+        if stripe.first_payments is None:
+            errors.append({"domain": "stripe:growth_paid", "reason": "first payment history unavailable"})
+        elif stripe.as_of is None or stripe.as_of < growth_cutoff:
+            errors.append({"domain": "stripe:growth_paid", "reason": "window coverage unavailable"})
+        else:
+            payments = stripe.first_payments
+
     data["growth"] = spark_growth.derive(
         growth_rows("growth_web"),
         growth_rows("growth_installs"),
         growth_cutoff,
         days,
         accounts=account_batch.rows,
-        payments=stripe.first_payments if stripe is not None else None,
+        payments=payments,
+        attribution=growth_rows("growth_channels"),
         voice=growth_rows("growth_voice"),
     )
     voice_rows = rows.get("voice_cost") if "voice_cost" not in failures else None

@@ -19,7 +19,13 @@ REAL_ACCOUNT_ROWS = sm.spark_accounts.account_rows
 
 
 def _ok(results):
-    return {"columns": [], "results": results, "stubbed": False, "error": None}
+    return {
+        "columns": [],
+        "results": results,
+        "stubbed": False,
+        "error": None,
+        "as_of": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -181,7 +187,10 @@ async def test_compute_team_uses_separate_endpoints_and_cache(monkeypatch):
         endpoint.assert_not_awaited()
 
 
-async def test_growth_keeps_authoritative_stages_when_other_sources_are_capped_or_out_of_window(monkeypatch):
+@pytest.mark.parametrize("stripe_lag", [False, True])
+async def test_growth_keeps_authoritative_stages_when_other_sources_are_capped_or_out_of_window(
+    monkeypatch, stripe_lag
+):
     iid = "ba81e000-370c-412c-8442-aaaabbbbcccc"
     launch = NOW - timedelta(days=3)
     trial = NOW - timedelta(days=2)
@@ -198,25 +207,37 @@ async def test_growth_keeps_authoritative_stages_when_other_sources_are_capped_o
         money,
         "stripe_facts",
         AsyncMock(
-            return_value=money.StripeFacts([], [], [], ({"user_id": "user_a", "paid_at": int(paid.timestamp())},))
+            return_value=money.StripeFacts(
+                [],
+                [],
+                [],
+                ({"user_id": "user_a", "paid_at": int(paid.timestamp())},),
+                as_of=NOW - timedelta(minutes=1) if stripe_lag else NOW,
+            )
         ),
     )
     monkeypatch.setitem(sm.spark_growth.ROW_CAP, "growth_voice", 1)
 
     async def fake(stem, sql, **kwargs):
         if stem.endswith("_growth_installs"):
-            return {**_ok([[iid, launch.isoformat(), None, None, None, "", "", "", ""]]), "as_of": NOW.isoformat()}
+            return {**_ok([[iid, launch.isoformat(), None, None, None, "anonymous"]]), "as_of": NOW.isoformat()}
         if stem.endswith("_growth_web"):
             return {**_ok([]), "as_of": (NOW + timedelta(days=2)).isoformat()}
         if stem.endswith("_growth_voice"):
             return {**_ok([["user_a", paid.isoformat()]]), "as_of": NOW.isoformat()}
+        if stem.endswith("_growth_channels"):
+            return {**_ok([]), "as_of": "invalid"}
         return _ok([])
 
     with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)):
         data, state, errors = await sm._refresh_payload(False, 90, NOW, sm.time.monotonic() + sm.BUDGET_S)
 
     assert state == "partial"
-    assert [step["n"] for step in data["growth"]["steps"]] == [None, None, 1, 1, 0, None, 1, 1]
+    assert [step["n"] for step in data["growth"]["steps"]] == [None, None, 1, 1, 0, None, 1, None if stripe_lag else 1]
+    assert data["growth"]["through"] == NOW.isoformat()
+    assert {"domain": "posthog:growth_channels", "reason": "computation timestamp unavailable"} in errors
+    if stripe_lag:
+        assert {"domain": "stripe:growth_paid", "reason": "window coverage unavailable"} in errors
     assert {"domain": "posthog:growth_voice", "reason": "growth row limit reached"} in errors
     assert {"domain": "posthog:growth_web", "reason": "window coverage unavailable"} in errors
 
@@ -658,7 +679,7 @@ async def test_a_failed_new_query_marks_its_section_unavailable(failing):
 
     async def fake(stem, q, **_):
         bad = sm.build_queries()[failing]
-        return {"columns": [], "results": [], "stubbed": False, "error": "boom" if q == bad else None}
+        return {**_ok([]), "error": "boom" if q == bad else None}
 
     with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)):
         data, state, errors = await sm.compute()

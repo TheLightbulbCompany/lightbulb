@@ -1,7 +1,9 @@
 """Spark Money through its payload and external billing boundaries."""
 
 import os
-from datetime import UTC, datetime
+
+import pytest
+from datetime import UTC, datetime, timedelta
 
 os.environ.setdefault("CLERK_ISSUER", "https://test.clerk.accounts.dev")
 
@@ -76,7 +78,8 @@ def test_money_uses_stripe_for_revenue_and_keeps_per_user_cost_estimates():
     assert result["checks"][1]["ok"] is True
 
 
-async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch):
+@pytest.mark.parametrize("mixed", [None, "old", "current"])
+async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch, mixed):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -126,15 +129,26 @@ async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch)
     monkeypatch.setattr(stripe.Subscription, "list_async", AsyncMock(return_value=page(old, spark)))
     old_paid = invoice | {"id": "in_older", "status_transitions": {"paid_at": _at("2026-01-15")}}
     zero_paid = invoice | {"id": "in_trial", "status_transitions": {"paid_at": _at("2026-01-01")}, "amount_paid": 0}
+    mixed_lines = {"data": [line, {"price": {"id": "other"}, "amount": 1000}], "has_more": False}
+    if mixed == "old":
+        old_paid = old_paid | {"lines": mixed_lines}
+    elif mixed == "current":
+        invoice = invoice | {"lines": mixed_lines}
+    monkeypatch.setattr(sm, "_stripe_cache", None)
     monkeypatch.setattr(stripe.Invoice, "list_async", AsyncMock(return_value=page(zero_paid, old_paid, invoice)))
     monkeypatch.setattr(
         stripe.Refund, "list_async", AsyncMock(return_value=page(refund, refund | {"status": "failed"}))
     )
     monkeypatch.setattr(stripe.InvoicePayment, "list_async", AsyncMock(return_value=page({"invoice": "in_spark"})))
     facts = await sm.stripe_facts(NOW)
+    if mixed == "current":
+        assert facts is None
+        return
     assert [(s["user_id"], s["monthly_usd"]) for s in facts.subscriptions] == [("user_a", 20)]
     assert facts.invoices == [{"user_id": "user_a", "paid_at": _at("2026-11-30"), "amount_usd": 20}]
-    assert facts.first_payments == ({"user_id": "user_a", "paid_at": _at("2026-01-15")},)
+    expected = ({"user_id": "user_a", "paid_at": _at("2026-01-15")},)
+    assert facts.first_payments == (None if mixed == "old" else expected)
+    assert facts.as_of == NOW
     assert facts.refunds == [{"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 5}]
 
 
@@ -353,8 +367,12 @@ async def test_failed_stripe_page_does_not_return_partial_or_cached_zero(monkeyp
         ),
     )
     assert await sm.stripe_facts(NOW) is None
-    assert await sm.stripe_facts(NOW) == sm.StripeFacts([], [], [])
-    assert await sm.stripe_facts(NOW) == sm.StripeFacts([], [], [])
+    complete = await sm.stripe_facts(NOW)
+    assert complete == sm.StripeFacts([], [], [], (), NOW)
+    assert await sm.stripe_facts(NOW + timedelta(minutes=1)) is complete
+    complete = await sm.stripe_facts(NOW)
+    assert complete == sm.StripeFacts([], [], [], (), NOW)
+    assert await sm.stripe_facts(NOW + timedelta(minutes=1)) is complete
 
 
 def test_partial_project_cost_does_not_become_a_complete_billed_tile_or_a_pass():

@@ -50,6 +50,13 @@ export function init(apiKey: string, options: Parameters<typeof posthog.init>[1]
 }
 
 export function watchCaptureConsent(apiKey: string): () => void {
+  // The SDK writes consent synchronously. Same-tab storage writes do not emit a storage event.
+  const sdkOptOut = posthog.opt_out_capturing;
+  const optOut: typeof sdkOptOut = (...args) => {
+    sdkOptOut.apply(posthog, args);
+    if (posthog.has_opted_out_capturing()) clearSparkFirstTouch();
+  };
+  posthog.opt_out_capturing = optOut;
   const onStorage = (event: StorageEvent) => {
     // PostHog uses this default consent key with localStorage. Inspect the
     // event itself so a quick opt-out followed by opt-in still drops the touch.
@@ -57,7 +64,10 @@ export function watchCaptureConsent(apiKey: string): () => void {
   };
   window.addEventListener("storage", onStorage);
   if (isLoaded() && posthog.has_opted_out_capturing()) clearSparkFirstTouch();
-  return () => window.removeEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    if (posthog.opt_out_capturing === optOut) posthog.opt_out_capturing = sdkOptOut;
+  };
 }
 
 /** Capture a product event. A no-op on the server and until PostHog has loaded (no key set). */
@@ -90,12 +100,6 @@ function clearSparkFirstTouch(): void {
   }
 }
 
-/** Withdraw analytics consent and forget any pending anonymous attribution. */
-export function optOutCapturing(): void {
-  if (typeof window === "undefined") return;
-  clearSparkFirstTouch();
-  if (isLoaded()) posthog.opt_out_capturing();
-}
 const UTM_FIELDS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "utm_id"];
 
 /** Retain the first eligible landing until the browser identifies. Referrer stores only the external origin. */

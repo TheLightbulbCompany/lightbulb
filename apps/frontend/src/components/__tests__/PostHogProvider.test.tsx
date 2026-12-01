@@ -10,6 +10,7 @@ const mockIdentify = vi.fn();
 const mockOptedOut = vi.fn(() => false);
 const mockReset = vi.fn();
 const mockOptOut = vi.fn();
+const mockOptIn = vi.fn();
 const mockRegister = vi.fn();
 const mockStopRecording = vi.fn();
 const mockStartRecording = vi.fn();
@@ -37,6 +38,7 @@ vi.mock("posthog-js", () => {
     has_opted_out_capturing: mockOptedOut,
     reset: mockReset,
     opt_out_capturing: mockOptOut,
+    opt_in_capturing: mockOptIn,
     register: mockRegister,
     stopSessionRecording: mockStopRecording,
     startSessionRecording: mockStartRecording,
@@ -296,14 +298,16 @@ describe("PostHogProvider", () => {
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
     navigate("/os?utm_source=private");
     const { PostHogProvider } = await import("../PostHogProvider");
-    const { optOutCapturing } = await import("@/lib/analytics");
+    const { client } = await import("@/lib/analytics");
     const { rerender } = render(<PostHogProvider><div /></PostHogProvider>);
 
     navigate("/sign-in");
     rerender(<PostHogProvider><div /></PostHogProvider>);
-    optOutCapturing();
+    mockOptOut.mockImplementationOnce(() => mockOptedOut.mockReturnValue(true));
+    client.opt_out_capturing();
     expect(mockOptOut).toHaveBeenCalled();
-    mockOptedOut.mockReturnValue(false);
+    mockOptIn.mockImplementationOnce(() => mockOptedOut.mockReturnValue(false));
+    client.opt_in_capturing();
     mockClerkState.isSignedIn = true;
     mockClerkState.userId = "user_123";
     rerender(<PostHogProvider><div /></PostHogProvider>);

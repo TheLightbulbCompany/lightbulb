@@ -40,7 +40,13 @@ export function Growth({ data, days }: { data?: GrowthData; days: number }) {
       </Card>
       <Card title="Install channels">
         {data?.channels ? (
-          <Table head={["Channel", "Installs"]} rows={data.channels.map(({ channel, installs }) => [channel, installs])} />
+          <>
+            <Table head={["Channel", "Installs"]} rows={data.channels.map(({ channel, installs }) => [channel, installs])} />
+            <p className="mt-3 text-xs text-muted-foreground">
+              Uses timestamped campaign, referral, and web first-touch data through the install’s first launch.
+              If those sources are missing, uses the install’s onboarding answer recorded by the reporting cutoff.
+            </p>
+          </>
         ) : (
           <p className="text-sm text-muted-foreground">Channel data is unavailable.</p>
         )}

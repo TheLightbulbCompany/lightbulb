@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from core.services.ops.growth import _parse_ts
 
 LOOKBACK_DAYS = 91
-ROW_CAP = {"growth_web": 50_000, "growth_installs": 5_000, "growth_voice": 50_000}
+ROW_CAP = {"growth_web": 50_000, "growth_installs": 5_000, "growth_voice": 50_000, "growth_channels": 50_000}
 _LABELS = (
     "Website visitors",
     "Download clickers",
@@ -43,9 +43,10 @@ def queries(where: str, release: str) -> dict[str, str]:
     )
     milestones = ",\n".join(f"minOrNullIf(e.timestamp, ({stage}) and e.timestamp >= l.launch)" for stage in stages)
     installs = f"""
-        select l.iid, l.launch, {milestones}, p.referrer, p.channel, p.touch, p.heard
+        select l.iid, l.launch, {milestones}, coalesce(nullIf(d.uid, ''), l.launch_id)
         from (
-          select {install_id} as iid, min(timestamp) as launch, argMin(person_id, timestamp) as pid
+          select {install_id} as iid, min(timestamp) as launch, argMin(distinct_id, timestamp) as launch_id,
+                 argMin(person_id, timestamp) as pid
           from events
           where event = 'app_first_launch' and {where} and {release}
             and properties.product = 'spark' and {install_id} is not null and timestamp <= now()
@@ -57,13 +58,11 @@ def queries(where: str, release: str) -> dict[str, str]:
             and {install_id} is not null and event in ('onboarding_completed', 'task_started', 'task_completed')
         ) as e on l.iid = e.iid
         left join (
-          select id, toString(properties.spark_referrer) as referrer,
-            toString(properties.spark_channel) as channel,
-            toString(properties.spark_first_touch) as touch,
-            toString(properties.spark_heard_from) as heard
-          from persons
-        ) as p on p.id = l.pid
-        group by l.iid, l.launch, p.referrer, p.channel, p.touch, p.heard
+          select person_id, max(distinct_id) as uid from person_distinct_ids
+          where startsWith(distinct_id, 'user_')
+          group by person_id having uniqExact(distinct_id) = 1
+        ) as d on d.person_id = l.pid
+        group by l.iid, l.launch, l.launch_id, d.uid
         order by l.launch desc limit {ROW_CAP["growth_installs"]}"""
     # Voice ends are account events. The server has no installation ID for them.
     voice = f"""
@@ -72,26 +71,69 @@ def queries(where: str, release: str) -> dict[str, str]:
           and startsWith(distinct_id, 'user_') and event = 'voice_session_ended'
           and toInt(properties.seconds) > 0 and coalesce(toString(properties.ended_reason), '') != 'signed_out'
         limit {ROW_CAP["growth_voice"]}"""
-    return {"growth_web": web, "growth_installs": installs, "growth_voice": voice}
+    # Person touch is looked up by the Clerk ID from DynamoDB. Campaigns and referrals use
+    # event timestamps because mutable person state cannot establish what was known at launch.
+    campaign = "JSONExtractString(toString(properties.$set_once), 'spark_channel')"
+    channels = f"""
+        select distinct_id as identity, 'touch' as kind, null as at, p.touch as value
+        from person_distinct_ids as d
+        inner join (
+          select id, toString(properties.spark_first_touch) as touch
+          from persons where notEmpty(toString(properties.spark_first_touch))
+        ) as p on d.person_id = p.id
+        where startsWith(distinct_id, 'user_')
+        union all
+        select distinct_id as identity, if(event = 'channel_applied', 'campaign', 'referral') as kind,
+               min(timestamp) as at, argMin(attribution_events.channel_value, timestamp) as value
+        from (
+          select distinct_id, event, timestamp, if(event = 'channel_applied', {campaign}, 'referral') as channel_value
+          from events where {where} and properties.product = 'spark'
+            and event in ('channel_applied', 'referred_by_applied') and timestamp <= now()
+        ) as attribution_events
+        where notEmpty(channel_value)
+        group by distinct_id, event
+        union all
+        select {install_id} as identity, 'heard' as kind, timestamp as at, toString(properties.choice) as value
+        from events where {where} and properties.product = 'spark' and {recent}
+          and event = 'heard_from_answered' and {install_id} is not null
+        """
+    return {
+        "growth_web": web,
+        "growth_installs": installs,
+        "growth_voice": voice,
+        "growth_channels": f"select * from ({channels}) limit {ROW_CAP['growth_channels']}",
+    }
 
 
 def covers(as_of: datetime, cutoff: datetime, days: int) -> bool:
     return as_of - timedelta(days=LOOKBACK_DAYS) <= cutoff - timedelta(days=days) <= cutoff <= as_of
 
 
-def channel(referrer, campaign, raw_touch, heard, launch: datetime) -> str:
-    if referrer:
-        return "referral"
-    utm = None
+def _touch_source(raw_touch, launch: datetime) -> str | None:
     if raw_touch:
         try:
             touch = json.loads(raw_touch)
             if isinstance(touch, dict) and (at := _parse_ts(touch.get("at"))) and at <= launch:
-                utm = touch.get("utm_source")
+                source = touch.get("utm_source")
+                return source if isinstance(source, str) else None
         except (TypeError, ValueError):
             pass
-    answer = heard if heard not in ("skipped", "not answered") else None
-    return campaign or utm or answer or "unknown"
+    return None
+
+
+def _channel(account_sources, answers, launch: datetime, cutoff: datetime) -> str:
+    sources = {}
+    for kind, stamp, value in account_sources:
+        if kind == "touch":
+            sources[kind] = _touch_source(value, launch)
+        elif (at := _parse_ts(stamp)) and at <= launch:
+            sources[kind] = value
+    first_answer = min(
+        ((at, value) for stamp, value in answers if (at := _parse_ts(stamp)) and launch <= at <= cutoff),
+        default=(None, None),
+    )[1]
+    answer = first_answer if first_answer not in ("skipped", "not answered") else None
+    return sources.get("referral") or sources.get("campaign") or sources.get("touch") or answer or "unknown"
 
 
 def _install_accounts(accounts: list[dict] | None) -> dict:
@@ -116,6 +158,7 @@ def derive(
     accounts: list | None = None,
     payments: list | None = None,
     voice: list | None = None,
+    attribution: list | None = None,
 ) -> dict:
     """Count reached steps and same-identity overlap independently."""
     start = cutoff - timedelta(days=days)
@@ -148,16 +191,25 @@ def derive(
     for stamps in voice_by_user.values():
         stamps.sort()
 
-    for iid, raw_launch, setup, typed, task, referrer, campaign, touch, heard in installs or ():
+    account_sources = defaultdict(list)
+    answers = defaultdict(list)
+    for identity, kind, stamp, value in attribution or ():
+        if kind == "heard":
+            answers[identity].append((stamp, value))
+        else:
+            account_sources[identity].append((kind, stamp, value))
+
+    for iid, raw_launch, setup, typed, task, launch_identity in installs or ():
         launch = _parse_ts(raw_launch)
         if launch is None or not start <= launch <= cutoff:
             continue
         reached[2].add(iid)
-        channels[channel(referrer, campaign, touch, heard, launch)] += 1
         owner = owners.get(iid)
         uid = owner["user_id"] if owner else None
         if uid:
             reached[3].add(iid)
+        if attribution is not None:
+            channels[_channel(account_sources[uid or launch_identity], answers[iid], launch, cutoff)] += 1
 
         stamps = voice_by_user.get(uid, [])
         first_voice = bisect_left(stamps, launch)
@@ -197,7 +249,7 @@ def derive(
             {"channel": name, "installs": count}
             for name, count in sorted(channels.items(), key=lambda item: (-item[1], item[0]))
         ]
-        if installs is not None
+        if installs is not None and accounts is not None and attribution is not None
         else None,
         "time_to_first_task": [
             {"bucket": name, "k": task_buckets[name], "n": task_buckets.total()}

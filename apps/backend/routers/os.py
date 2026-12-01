@@ -8,6 +8,7 @@ web sign-up stores `os_referred_by` before the account exists), `os_invite_bonus
 day went on their own trial; it and `os_referral_days` together stop at `MAX_FREE_DAYS` less the trial), and for voice `os_voice_active` (their open session ids) and
 `os_voice_seconds` (their voice total). After they delete it, `os_deleted_at` is all that remains. Voice sessions themselves are `core.voice.os_voice`."""
 
+import hmac
 import json
 import logging
 import re
@@ -740,6 +741,18 @@ async def post_event(request: Request, auth: AuthContext | None = Depends(get_op
     return ack
 
 
+@router.get("/crash/consent", operation_id="os_crash_consent")
+async def get_crash_consent(auth: AuthContext = Depends(get_human_session)) -> Response:
+    """Issue a proof for the current account consent version."""
+    epoch = await spark_store.crash_consent_epoch(auth.user_id)
+    headers = {"cache-control": "no-store"}
+    if epoch is None:
+        return Response(status_code=503, headers=headers)
+    if not epoch:
+        return Response(status_code=410, headers=headers)
+    return Response(content=epoch, media_type="text/plain", headers=headers)
+
+
 @router.post("/crash", status_code=202, operation_id="os_crash")
 async def post_crash(request: Request, auth: AuthContext | None = Depends(get_optional_human_session)) -> Response:
     """202 acknowledges capture, 422 closes a permanent capture drop, and 410 closes a privacy discard."""
@@ -755,16 +768,16 @@ async def post_crash(request: Request, auth: AuthContext | None = Depends(get_op
         or not 0 < crashed_at <= time.time_ns() // 1_000_000
         or type(attempt) is not int
         or not 1 <= attempt <= 1_000_000
-        or scope not in ("account", "signed_out", "account_consent_v2", "signed_out_consent_v2")
+        or scope not in ("account", "signed_out", "account_consent_v2", "account_consent_v3", "signed_out_consent_v2")
         or common.get("platform") != "windows"
         or "app_version" not in common
     ):
         return Response(status_code=400)
-    # Legacy reports lack durable local account invalidation. Old tasks reject
-    # the updated scopes before capture, so updated clients can retry during rollout.
-    if scope in ("account", "signed_out"):
+    # Earlier account reports lack a server consent epoch. Old tasks reject v3
+    # before capture, so updated clients can retry during rollout.
+    if scope in ("account", "signed_out", "account_consent_v2"):
         return Response(status_code=410)
-    if (scope == "account_consent_v2" and auth is None) or (
+    if (scope == "account_consent_v3" and auth is None) or (
         scope == "signed_out_consent_v2" and (auth is not None or "authorization" in request.headers)
     ):
         return Response(status_code=503)
@@ -772,10 +785,13 @@ async def post_crash(request: Request, auth: AuthContext | None = Depends(get_op
     if (not auth and not _PER_IP.allow(_extract_caller_ip(request))) or not _PER_ID.allow(distinct_id):
         return Response(status_code=429)
     if auth:
-        optout = await spark_store.crash_optout_status(auth.user_id, crashed_at)
-        if optout is None:
+        proof = body.get("consentEpoch")
+        if not isinstance(proof, str) or not re.fullmatch(r"[0-9a-f]{64}", proof):
+            return Response(status_code=410)
+        epoch = await spark_store.crash_consent_epoch(auth.user_id)
+        if epoch is None:
             return Response(status_code=503)
-        if optout:
+        if not epoch or not hmac.compare_digest(proof, epoch):
             return Response(status_code=410)
     # The reporting build gates ingestion. Only a known crashed build reaches PostHog.
     common.pop("app_version")

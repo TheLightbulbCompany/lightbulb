@@ -878,6 +878,18 @@ async def test_redelivered_user_created_after_user_deleted_does_not_restore_the_
     assert "Item" not in ddb.get_item(Key={"user_id": "user_a"})
 
 
+@pytest.fixture(autouse=True)
+def crash_signing_key(monkeypatch):
+    monkeypatch.setenv("PAPERCLIP_SERVICE_TOKEN_KEY", "test-crash-signing-key")
+
+
+async def get_crash_epoch(who=A):
+    res = await req("GET", "/os/crash/consent", who)
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-store"
+    return res.text
+
+
 async def send_crash(who=None, **extra):
     payload = {
         "installId": INSTALL,
@@ -886,7 +898,7 @@ async def send_crash(who=None, **extra):
         "platform": "windows",
         "appVersion": "2.1.1",
         "crashVersion": "2.1.0",
-        "scope": "account_consent_v2",
+        "scope": "account_consent_v3",
         "attempt": 1,
         "dump": SENTENCE,
     } | extra
@@ -904,6 +916,7 @@ async def test_durable_windows_crash_acknowledges_capture_and_deduplicates_repla
 
     monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
     ddb.put_item(Item={"user_id": "user_a"})
+    report["consentEpoch"] = await get_crash_epoch()
     assert (await send_crash(A, **report)).status_code == 503
     outcome = "accepted"
     assert (await send_crash(A, **report)).status_code == 202
@@ -937,10 +950,13 @@ async def test_durable_crash_discards_prior_withdrawal_and_retries_auth_or_priva
     assert (await send_crash(scope="signed_out")).status_code == 410
     assert (await send_crash()).status_code == 503
     assert (await send_crash(A, scope="signed_out_consent_v2")).status_code == 503
+    assert (await send_crash(A, scope="account_consent_v2")).status_code == 410
+    assert (await req("GET", "/os/crash/consent")).status_code == 401
     ddb.delete_item(Key={"user_id": "user_a"})
-    assert (await send_crash(A)).status_code == 410
+    assert (await send_crash(A, consentEpoch="a" * 64)).status_code == 410
     monkeypatch.setattr(spark_store, "_row", failed_read)
-    assert (await send_crash(A)).status_code == 503
+    assert (await send_crash(A, consentEpoch="a" * 64)).status_code == 503
+    assert (await req("GET", "/os/crash/consent", A)).status_code == 503
     assert not ph.captures
 
 
@@ -960,12 +976,17 @@ async def test_durable_crash_discards_during_withdrawal_and_after_delayed_enable
         return "accepted"
 
     monkeypatch.setattr(product_analytics, "capture_durable_crash", capture)
-    crashed_at = int(datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    actual_crash = int(datetime(2026, 11, 30, 23, 50, tzinfo=timezone.utc).timestamp() * 1000)
     ddb.put_item(Item={"user_id": "user_a"})
-    await os_voice._set_opt_out("user_a", (crashed_at - 1) * 1_000_000)
-    report = {"crashedAt": crashed_at, "crashId": str(uuid.uuid4())}
+    ddb.put_item(Item={"user_id": "user_b"})
+    stale_epoch = await get_crash_epoch()
+    assert (await send_crash(B, consentEpoch=stale_epoch)).status_code == 410
+    await os_voice._set_opt_out("user_a", (actual_crash - 60_000) * 1_000_000)
+    assert (await req("GET", "/os/crash/consent", A)).status_code == 410
+    # Windows was five minutes fast. Its dump appears to follow an enable one minute after the crash.
+    report = {"crashedAt": actual_crash + 300_000, "consentEpoch": stale_epoch}
     assert (await send_crash(A, **report)).status_code == 410
-    enabled_at = (crashed_at + 1) * 1_000_000
+    enabled_at = (actual_crash + 60_000) * 1_000_000
     if old_task:
         ddb.update_item(
             Key={"user_id": "user_a"},
@@ -975,9 +996,8 @@ async def test_durable_crash_discards_during_withdrawal_and_after_delayed_enable
     else:
         await os_voice.clear_opt_out("user_a", enabled_at)
     assert (await send_crash(A, **report)).status_code == 410
-    assert (await send_crash(A, crashedAt=crashed_at - 1)).status_code == 410
-    assert (await send_crash(A, crashedAt=crashed_at + 1)).status_code == 410
-    assert (await send_crash(A, crashedAt=crashed_at + 2)).status_code == 202
+    assert (await send_crash(A)).status_code == 410
+    assert (await send_crash(A, consentEpoch=await get_crash_epoch())).status_code == 202
 
 
 async def test_consent_enable_preserves_existing_withdrawal_time(ddb, monkeypatch):

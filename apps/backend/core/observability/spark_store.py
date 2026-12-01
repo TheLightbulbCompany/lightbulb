@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hmac
 import json
 import logging
 import re
@@ -26,6 +27,7 @@ from botocore.config import Config
 from core.config import settings
 from core.dynamodb import get_table, run_in_thread
 from core.observability.metrics import put_metric
+from core.services.service_token import _signing_key
 
 logger = logging.getLogger(__name__)
 
@@ -363,7 +365,7 @@ async def _row(user_id: str) -> dict | None:
             await run_in_thread(
                 get_table("users").get_item,
                 Key={"user_id": user_id},
-                ProjectionExpression="user_id, os_analytics_off, os_analytics_at, os_analytics_withdrawn_at, os_deleted_at",
+                ProjectionExpression="user_id, os_analytics_off, os_analytics_at, os_analytics_withdrawn_at, os_deleted_at, created_at",
                 ConsistentRead=True,
             )
         ).get("Item") or {}
@@ -391,25 +393,22 @@ async def analytics_optout_status(user_id: str) -> bool | None:
     return None if item is None else bool(item.get("os_analytics_off") or item.get("os_deleted_at"))
 
 
-async def crash_optout_status(user_id: str, crashed_at_ms: int) -> bool | None:
-    """True discards a report, False allows it, and None defers until consent can be confirmed."""
+async def crash_consent_epoch(user_id: str) -> str | None:
+    """Return the signed current consent version, an empty string for no consent, or None on an outage."""
     item = await _row(user_id)
     if item is None:
         return None
-    if not item or item.get("os_deleted_at"):
-        return True
-    crash_ns = crashed_at_ms * 1_000_000
-    choice_at = item.get("os_analytics_at", 0)
-    withdrawn_at = item.get("os_analytics_withdrawn_at", 0)
-    # The latest enabled choice must precede the crash. A subsequent enable, even a
-    # repeat, cannot establish earlier consent. This also works with old consent writers
-    # that update only the choice timestamp and flag. Untouched accounts default to on.
-    return bool(
-        item.get("os_analytics_off")
-        or choice_at >= crash_ns
-        or withdrawn_at >= crash_ns
-        or (withdrawn_at and choice_at <= withdrawn_at)
-    )
+    if not item or item.get("os_deleted_at") or item.get("os_analytics_off"):
+        return ""
+    choice = int(item.get("os_analytics_at", 0))
+    withdrawal = int(item.get("os_analytics_withdrawn_at", 0))
+    if withdrawal and choice <= withdrawal:
+        return ""
+    message = json.dumps(["spark-crash-consent-v1", user_id, str(item.get("created_at", "")), choice, withdrawal])
+    try:
+        return hmac.digest(_signing_key().encode(), message.encode(), "sha256").hex()
+    except RuntimeError:
+        return None
 
 
 # --- write and delete ---------------------------------------------------------------------------------------

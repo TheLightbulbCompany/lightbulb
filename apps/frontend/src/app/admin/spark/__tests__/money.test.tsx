@@ -80,6 +80,7 @@ describe("Spark Money", () => {
     expect(within(lowest).queryByText("estimate")).toBeNull();
     expect(screen.getByText(/89 of 90 UTC days/)).toBeTruthy();
     expect(screen.getByText(/from people sharing usage data/)).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Money metrics" })).getByText("Tracked voice cost")).toBeTruthy();
     expect(screen.getByText(/\+\$1\.00 vs previous period \(estimate\)/)).toBeTruthy();
     expect(screen.getByText("1 / 4 (25%)")).toBeTruthy();
   });
@@ -119,6 +120,7 @@ describe("Spark Money", () => {
     expect(openAi.getByText("differs by $0.0075 (estimate)")).toBeTruthy();
     expect(openAi.getByText("estimate")).toBeTruthy();
     expect(openAi.getByText(/Full project coverage/)).toBeTruthy();
+    expect(screen.getByText(/A difference of up to 5% of the OpenAI billed total counts as a match/)).toBeTruthy();
     expect(screen.getByText("matches")).toBeTruthy();
   });
 

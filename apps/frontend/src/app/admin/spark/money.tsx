@@ -66,7 +66,7 @@ function Reconciliation({ checks }: { checks: MoneyData["checks"] }) {
   return (
     <Card title="Reconciliation">
       <p className="mb-3 text-sm text-muted-foreground">
-        Tracked session costs match OpenAI billing within 5% of the billed total.
+        A difference of up to 5% of the OpenAI billed total counts as a match.
         Live subscription counts from Spark account records and Stripe must agree exactly.
       </p>
       <Table
@@ -136,7 +136,7 @@ export function Money({ data, days, team }: { data: MoneyData; days: SparkDays; 
               const estimate = usesVoiceCost && data.voice_cost_estimate;
               const comparisonEstimate = estimate || (usesVoiceCost && data.voice_cost_prev_estimate);
               return (
-                <MetricStat key={key} label={label}
+                <MetricStat key={key} label={key === "voice_cost" && !usesBilling ? "Tracked voice cost" : label}
                   value={key === "paying" && value !== null ? count.format(value) : <Amount value={value} estimate={estimate} />}
                   tone={value === null ? "unknown" : "default"}
                   hint={delta === null

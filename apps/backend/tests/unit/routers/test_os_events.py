@@ -416,12 +416,19 @@ async def test_unknown_event_is_204_and_sends_nothing(ph, ddb):
     assert ph.captures == []
 
 
+async def test_task_failed_preserves_the_brain_timeout_reason(ph, ddb):
+    await send("task_failed", {"task_id": TASK_ID, "reason": "brain_timeout"})
+    (event,) = ph.named("task_failed")
+    assert event["properties"]["reason"] == "brain_timeout"
+    assert event["properties"]["task_id"] == TASK_ID
+
+
 async def test_unknown_keys_and_bad_values_are_dropped_and_the_event_still_goes(ph, ddb):
     props = {"method": "apple", "is_new_account": "yes", "extra": 1}
     await send("signin_completed", props)
     await send("signin_started", {"method": "carrier pigeon"})
     await send("onboarding_completed", {"seconds_total": 86401, "skipped_sign_in": 1})
-    await send("task_failed", {"reason": "brain_timeout"})
+    await send("task_failed", {"reason": "the brain ran out of time"})
     got = [
         {
             k: v

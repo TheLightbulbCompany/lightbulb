@@ -117,7 +117,7 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     },
     "task_failed": {
         "task_id": _match(TASK_ID),
-        "reason": _enum("auth", "quota", "rate", "unreachable", "signed_out", "other"),
+        "reason": _enum("auth", "quota", "rate", "unreachable", "signed_out", "brain_timeout", "other"),
     },
     "problem_raised": {"kind": _PROBLEM_KIND},
     "upgrade_clicked": {},

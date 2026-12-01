@@ -40,7 +40,7 @@ in Spark 2.1.6 source and was gone by 2.1.7. If a retained build still sends it,
 | `first_conversation` | Desktop engine observes its first qualifying conversation on an install, or iOS first goes live | None | None. Conversation metrics use voice-session ends and typed task starts. |
 | `task_started` | Desktop engine starts a delegation | `task_id` (engine delegation ID), `source` (`voice`, `typed`, `automation`), `talk_kind` (`hold`, `handsFree`, `typed`, `wakeWord`, `none`) | Typed conversations, task stop rate and tasks left hanging |
 | `task_completed` | Desktop engine completes a delegation | `task_id`, `source`, `seconds_bucket` (`lt10`, `lt30`, `lt120`, `lt600`, `gte600`) | Task success, doers, activation, retention, time to first task, active invitees and tasks left hanging |
-| `task_failed` | Desktop engine fails a delegation | `task_id`, `reason` (`auth`, `quota`, `rate`, `unreachable`, `signed_out`, `other`) | Task success, failure reasons and tasks left hanging |
+| `task_failed` | Desktop engine fails a delegation | `task_id`, `reason` (`auth`, `quota`, `rate`, `unreachable`, `signed_out`, `brain_timeout`, `other`) | Task success, failure reasons and tasks left hanging |
 | `task_stopped` | Desktop engine stops a delegation | `task_id`, `how` (`pressed`, `said`, `other`) | Stop rate by method and tasks left hanging |
 | `problem_raised` | Desktop engine raises a problem, once per kind per run | `kind` (protocol `ProblemKind`, constrained by the allow-list) | Problems by kind, installs with brain unavailable and crash signals |
 | `upgrade_clicked` | Desktop engine handles `account.open` for checkout | None | Trial upgrade clicks |

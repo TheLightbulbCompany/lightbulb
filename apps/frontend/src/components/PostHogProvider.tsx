@@ -31,10 +31,8 @@ const POSTHOG_URL_KEYS = [
 ] as const;
 
 /**
- * The PostHog project is shared by dev, prod and the launch site, so every
- * client event carries `environment`. It comes from the page's own host, not
- * the build: a dev host can serve a prod-built bundle (both are Vercel
- * production domains), which once tagged dev pageviews `prod`.
+ * Client events carry the page's environment. The host also determines whether
+ * analytics runs: Vercel can serve a production bundle on a dev host.
  */
 export function resolveEnvironment(hostname: string | undefined): "prod" | "launch" | "dev" {
   const host = (hostname ?? "").toLowerCase();
@@ -51,6 +49,9 @@ export function resolveEnvironment(hostname: string | undefined): "prod" | "laun
 const currentEnvironment = () =>
   resolveEnvironment(typeof window === "undefined" ? undefined : window.location.hostname);
 
+// Dev, preview and local hosts may receive a bundle with the production key.
+const currentKey = () => currentEnvironment() === "dev" ? "" : POSTHOG_KEY;
+
 /**
  * Initialise PostHog on first client mount.
  *
@@ -64,9 +65,10 @@ const currentEnvironment = () =>
 function PostHogInit() {
   const initializedRef = useRef(false);
   useEffect(() => {
-    if (initializedRef.current || !POSTHOG_KEY) return;
+    const key = currentKey();
+    if (initializedRef.current || !key) return;
     initializedRef.current = true;
-    initAnalytics(POSTHOG_KEY, {
+    initAnalytics(key, {
       api_host: POSTHOG_API_HOST,
       ui_host: POSTHOG_UI_HOST,
       person_profiles: "identified_only",
@@ -149,7 +151,7 @@ function PostHogIdentify() {
   const identifiedRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!POSTHOG_KEY) return;
+    if (!currentKey()) return;
 
     if (isSignedIn && userId && identifiedRef.current !== userId) {
       // The dashboard reads the person's `email`; the same call sends `$initial_utm_source`.
@@ -176,7 +178,7 @@ function PostHogIdentify() {
  */
 function PostHogErrorForwarder() {
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (!currentKey()) return;
 
     const onError = (event: ErrorEvent) => {
       captureException(event.error ?? new Error(event.message));

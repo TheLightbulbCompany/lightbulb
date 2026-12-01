@@ -1,9 +1,10 @@
 """Spark product metrics for the admin console: HogQL run as saved PostHog endpoints, cached.
 
 Events come from the desktop app via POST /os/event (core/observability/spark_events.py) and from
-the server (subscription_*, ...). Every query excludes team accounts (``_internal_filter``) and other
-environments, and is bounded by time. Usage queries also need an account (``_account_filter``). Not the install
-list (``installs``: every first launch of a released app, signed in or not) nor the anonymous download clicks.
+the server (subscription_*, ...). Every query is scoped to its environment and bounded by time.
+By default queries exclude team accounts using the DynamoDB account snapshot and PostHog person mappings.
+Legacy usage queries need an account (``_account_filter``). Conversations, installs, and download
+clicks can include anonymous people.
 
 Identity: pre-sign-in events are under the install id, aliased to the Clerk user at sign-in, so
 everything per-user keys on HogQL ``person_id``. Installs = persons with an ``app_first_launch`` that carries an app_version (a released app).
@@ -22,12 +23,14 @@ import re
 import statistics
 import time
 from collections import Counter
+from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta, timezone
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from core.config import settings
 from core.services import posthog_admin
 from core.services.ops import envelope as env
+from core.services.ops import spark_accounts, spark_usage
 from core.services.ops.growth import _hogql_filter, _monday, _parse_ts, _utc_date, _weeks
 
 WEEKS = 12
@@ -44,6 +47,7 @@ OK_TTL_S, FAIL_TTL_S = 300, 60
 # its endpoints run live; the next load, a minute later, reads the stored results.
 PARALLEL, QUERY_TIMEOUT_S, BUDGET_S = 3, 15.0, 25.0
 INSTALL_CAP = 5000
+CONVERSATION_CAP = 50_000
 TRIAL_DAYS, TRIAL_MINUTES = 7, 120  # the trial: ends at whichever comes first (PR #5442 sends `days` on trial_started)
 TRIAL_WINDOW_DAYS = 60
 BUCKETS = (("lt5m", 5), ("lt30m", 30), ("lt2h", 120), ("lt24h", 1440))  # minutes: launch -> first human task
@@ -53,6 +57,7 @@ STEPS = ("signin", "brain", "permission", "onboarding", "first task", "activated
 
 # Failed query -> the top-level payload keys built from it (see derive).
 QUERY_KEYS: dict[str, tuple[str, ...]] = {
+    "conversations": ("overview", "usage"),
     "doers_weekly": ("wad",),
     "doers_7d": ("wad",),
     "installs": ("cohorts", "funnel", "channels", "people", "time_to_first_task", "heard_from", "truncated"),
@@ -75,14 +80,21 @@ _UTC_DAY = "toDate(toTimeZone(timestamp, 'UTC'))"
 _UTC_WEEK = "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)"
 
 
-def _internal_filter() -> str:
-    """Exclude team accounts: every person (alias-resolved, so their pre-sign-in install events too)
-    that owns a Clerk id in SPARK_INTERNAL_USER_IDS / PLATFORM_ADMIN_USER_IDS."""
-    ids = sorted(i for i in settings.spark_internal_user_ids if _SAFE_ID.match(i))
+def _internal_filter(excluded_ids: frozenset[str] | None = None) -> str:
+    """Exclude team and test accounts by person, including any aliased pre-sign-in events."""
+    email_filter = (
+        "person_id not in (select id from persons "
+        "where endsWith(lower(toString(properties.email)), '@thelightbulb.company'))"
+    )
+    if excluded_ids is None:
+        excluded_ids = settings.spark_internal_user_ids
+    ids = sorted(i for i in excluded_ids if _SAFE_ID.fullmatch(i))
     if not ids:
-        return "1 = 1"
+        return email_filter
     id_list = ", ".join(repr(i) for i in ids)
-    return f"person_id not in (select person_id from person_distinct_ids where distinct_id in ({id_list}))"
+    # The direct distinct ID also covers events whose person mapping has not reached PostHog yet.
+    id_filter = f"person_id not in (select person_id from person_distinct_ids where distinct_id in ({id_list}))"
+    return f"distinct_id not in ({id_list}) and {id_filter} and {email_filter}"
 
 
 def _account_filter() -> str:
@@ -103,9 +115,15 @@ def _human(p: str = "") -> str:
     return f"{p}event = 'task_completed' and coalesce(toString({p}properties.source), '') != 'automation'"
 
 
-def build_queries() -> dict[str, str]:
-    w = f"{_hogql_filter(settings.ENVIRONMENT or '')} and {_internal_filter()}"
-    wa = f"{w} and {_account_filter()}"  # usage queries need an account; `installs` and `downloads` do not
+def build_queries(include_team: bool = False, *, excluded_ids: frozenset[str] | None = None) -> dict[str, str]:
+    w = _hogql_filter(settings.ENVIRONMENT or "")
+    excluded = "" if include_team else _internal_filter(excluded_ids)
+    if excluded:
+        w = f"{w} and {excluded}"
+    referrer_where = f" where {excluded}" if excluded else ""
+    # Retain invitee totals when a referrer is excluded or cannot be resolved.
+    referrer = "f.ref" if include_team else "coalesce(d.distinct_id, '')"
+    wa = f"{w} and {_account_filter()}"  # legacy usage queries need an account
     human = _human()
     plat = "coalesce(nullIf(toString(properties.platform), ''), 'unknown')"
     ver = "coalesce(nullIf(toString(properties.app_version), ''), 'unknown')"
@@ -201,6 +219,28 @@ def build_queries() -> dict[str, str]:
             select coalesce(nullIf(toString(properties.source), ''), nullIf(toString(properties.placement), ''), 'unknown') as k, count()
             from events where event = 'spark_download_clicked' and {w} and timestamp >= now() - interval 30 day
             group by k order by count() desc limit 20""",
+        # The app event bridge release-gates typed starts. Server voice ends have an optional app_version and
+        # are emitted once per session. A signed_out close is personless because the account is being deleted.
+        # The 400d scan supports first-conversation metrics while it covers the full history of these events.
+        "conversations": f"""
+            select c.person_id, coalesce(d.uid, '') as uid, coalesce(p.email, '') as email,
+              c.day, c.hour, c.voice_sessions, c.voice_s, c.typed
+            from (select person_id, toString({_UTC_DAY}) as day,
+                    toHour(toTimeZone(timestamp, 'UTC')) as hour,
+                    countIf(event = 'voice_session_ended') as voice_sessions,
+                    sumIf(toInt(properties.seconds), event = 'voice_session_ended') as voice_s,
+                    countIf(event = 'task_started') as typed
+                  from events
+                  where {w} and toString(properties.product) = 'spark'
+                    and timestamp >= now() - interval 400 day
+                    and ((event = 'voice_session_ended' and toInt(properties.seconds) > 0
+                          and coalesce(toString(properties.ended_reason), '') != 'signed_out')
+                         or (event = 'task_started' and toString(properties.source) = 'typed'))
+                  group by person_id, day, hour) as c
+            left join (select person_id, max(distinct_id) as uid from person_distinct_ids
+                       where startsWith(distinct_id, 'user_') group by person_id) as d on d.person_id = c.person_id
+            left join (select id, toString(properties.email) as email from persons) as p on p.id = c.person_id
+            limit {CONVERSATION_CAP}""",
         # Voice per person and UTC month (6 months): seconds = sum(voice_session_ended.seconds), sessions.
         # Minutes = seconds / 60; cost = minutes x SPARK_VOICE_USD_PER_MIN (an estimate).
         "voice_monthly": f"""
@@ -318,7 +358,7 @@ def build_queries() -> dict[str, str]:
             left join (select id, toString(properties.email) as email from persons) as p on p.id = e.person_id
             group by e.event, d.distinct_id, p.email
             union all
-            select 'friend', f.ref, coalesce(rp.email, ''), toInt64(max(f.acct)),
+            select 'friend', {referrer}, coalesce(rp.email, ''), toInt64(max(f.acct)),
               toInt64(countIf({h}) > 0), toInt64(countIf(e.event = 'subscription_started') > 0)
             from (select x.person_id as person_id, x.acct as acct, q.ref as ref
                   from (select person_id, if({_account_filter()}, 1, 0) as acct from events
@@ -329,9 +369,9 @@ def build_queries() -> dict[str, str]:
             left join (select person_id, event, timestamp, properties from events
                        where event in ('task_completed', 'subscription_started') and {wa}
                          and timestamp >= now() - interval 90 day) as e on e.person_id = f.person_id
-            left join (select person_id, distinct_id from person_distinct_ids) as d on d.distinct_id = f.ref
+            left join (select person_id, distinct_id from person_distinct_ids{referrer_where}) as d on d.distinct_id = f.ref
             left join (select id, toString(properties.email) as email from persons) as rp on rp.id = d.person_id
-            group by f.person_id, f.ref, rp.email
+            group by f.person_id, {referrer}, rp.email
             limit 5000""",
     }
 
@@ -528,6 +568,11 @@ def _invites(rows: list) -> dict | None:
     friends = [0, 0, 0, 0]  # invited, signed in, with a task, subscribed
     copied = applied = credited_days = 0
     for kind, ref, email, a, b, c in rows:
+        if kind == "friend":
+            for i, x in enumerate((1, a, b, c)):
+                friends[i] += int(x)
+            if not ref:
+                continue
         r = refs.setdefault(str(ref), {"email": None, "copies": 0, "friends": 0, "tasks": 0, "paying": 0})
         r["email"] = r["email"] or email or None
         if kind == "referral_link_copied":
@@ -540,8 +585,6 @@ def _invites(rows: list) -> dict | None:
             r["friends"] += 1
             r["tasks"] += int(b)
             r["paying"] += int(c)
-            for i, x in enumerate((1, a, b, c)):
-                friends[i] += int(x)
     invited = friends[0]
     table = sorted(
         (r for r in refs.values() if r["copies"] or r["friends"]), key=lambda r: (-r["friends"], -r["copies"])
@@ -637,12 +680,19 @@ def _signals(rows: list) -> dict:
         "features": sorted(feats, key=lambda f: (-f["people_30d"], f["feature"])) or None,
         # about: a person who updated during the week is in two versions
         "crash": _kn(total("problem_raised", "people_7d"), sum(p for _, p in opened)) if opened else None,
-        "versions": [{"version": k, "people_7d": p} for k, p in opened] or None,
+        "versions": [{"version": k, "people_7d": p} for k, p in opened if p > 0] or None,
         "updates": [{"to_version": LABELS.get(k, k), "installs_30d": r.count} for k, r in updates] or None,
     }
 
 
-def derive(rows: dict[str, list], now: datetime) -> dict:
+def derive(
+    rows: dict[str, list],
+    now: datetime,
+    *,
+    accounts: list[spark_accounts.Account] | None = None,
+    days: int = 7,
+    activity_as_of: datetime | None = None,
+) -> dict:
     """Raw HogQL rows (by query name) -> the JSON payload. Pure; no I/O. Counts only; every share is k and n."""
     weeks = _weeks(now, WEEKS)
     cur = weeks[-1]
@@ -742,7 +792,13 @@ def derive(rows: dict[str, list], now: datetime) -> dict:
     def top(event):
         return [{"key": str(k), "count": int(n)} for e, k, n, _ in rows["problems"] if e == event][:10]
 
+    conversations = rows.get("conversations")
+    snapshot = activity_as_of or now
     return {
+        "overview": spark_usage.overview(conversations, accounts, now, days, activity_as_of=snapshot)
+        if conversations is not None and accounts is not None
+        else None,
+        "usage": spark_usage.usage(conversations, snapshot, days) if conversations is not None else None,
         "generated_at": now.isoformat(),
         "wad": {
             "last7": per7.get("last7", 0),
@@ -796,18 +852,65 @@ def derive(rows: dict[str, list], now: datetime) -> dict:
     }
 
 
-_cache: tuple[float, dict | None, str, list[dict]] | None = None  # (expires_at, data, state, errors)
+type _Payload = tuple[dict | None, str, list[dict]]
 
 
-async def compute() -> tuple[dict | None, str, list[dict]]:
-    """Run every query. A failed query -> its sections are listed in data["unavailable"] (built from empty rows, never shown).
-    Failures are cached too (60s) so an open page during a PostHog outage doesn't hammer the API."""
-    global _cache
-    if _cache is not None and _cache[0] > time.monotonic():
-        return _cache[1], _cache[2], _cache[3]
+class _AccountBatch(NamedTuple):
+    expires: float
+    rows: list[dict] | None
+    excluded_ids: frozenset[str]
+    error: str | None
 
-    queries = build_queries()
-    gate, deadline = asyncio.Semaphore(PARALLEL), time.monotonic() + BUDGET_S
+
+class _PostHogBatch(NamedTuple):
+    expires: float
+    fetched_at: datetime
+    results: dict[str, dict]
+    excluded_ids: frozenset[str]
+
+
+_cache: dict[tuple[bool, int], tuple[float, _Payload]] = {}
+_posthog_cache: dict[bool, _PostHogBatch] = {}
+_loading_payload: dict[tuple[bool, int], asyncio.Task[_Payload]] = {}
+_loading_posthog: dict[tuple[bool, frozenset[str]], asyncio.Task[_PostHogBatch]] = {}
+_account_cache: _AccountBatch | None = None
+_loading_accounts: dict[str, asyncio.Task[_AccountBatch]] = {}
+
+
+async def _shared[K, T](loading: dict[K, asyncio.Task[T]], key: K, refresh: Callable[[], Coroutine[Any, Any, T]]) -> T:
+    task = loading.get(key)
+    if task is None:
+        task = loading[key] = asyncio.create_task(refresh())
+
+        def done(finished: asyncio.Task[T]) -> None:
+            del loading[key]
+            if not finished.cancelled():
+                finished.exception()  # retrieve failures even if every caller disconnected
+
+        task.add_done_callback(done)
+    # The refresh has its own budget. A disconnected caller must not cancel other callers' refresh.
+    return await asyncio.shield(task)
+
+
+async def _posthog_results(
+    include_team: bool, now: datetime, deadline: float, excluded_ids: frozenset[str] = frozenset()
+) -> _PostHogBatch:
+    cached = _posthog_cache.get(include_team)
+    if cached is not None and cached.expires > time.monotonic() and cached.excluded_ids == excluded_ids:
+        return cached
+    return await _shared(
+        _loading_posthog,
+        (include_team, excluded_ids),
+        lambda: _refresh_posthog(include_team, now, deadline, excluded_ids),
+    )
+
+
+async def _refresh_posthog(
+    include_team: bool, now: datetime, deadline: float, excluded_ids: frozenset[str]
+) -> _PostHogBatch:
+    queries = build_queries(include_team, excluded_ids=excluded_ids)
+    suffix = "_team" if include_team else ""
+    gate = asyncio.Semaphore(PARALLEL)
 
     async def run(n: str, q: str) -> dict:
         late = {"columns": [], "results": [], "as_of": None, "stubbed": False, "error": "timeout"}
@@ -815,23 +918,111 @@ async def compute() -> tuple[dict | None, str, list[dict]]:
             left = deadline - time.monotonic()
             if left <= 0:  # not sent: it could not finish inside the request
                 return late
-            stem = f"spark_{settings.ENVIRONMENT}_{n}"  # dev and prod share one PostHog project
+            stem = f"spark_{settings.ENVIRONMENT}_{n}{suffix}"  # dev and prod share one PostHog project
             call = posthog_admin.endpoint(stem, q, timeout_s=min(QUERY_TIMEOUT_S, left))
             try:  # httpx's timeout is per phase and a publish is several requests: this is the bound on the whole call
-                return await asyncio.wait_for(call, left)
+                result = await asyncio.wait_for(call, left)
             except asyncio.TimeoutError:
                 return late
+            # Reaching the explicit SQL limit can hide activity and make a returning person look new.
+            if n == "conversations" and not result["error"] and len(result["results"]) >= CONVERSATION_CAP:
+                return {**result, "error": "conversation row limit reached"}
+            return result
 
-    results = await asyncio.gather(*(run(n, q) for n, q in queries.items()))
-    if all(r["stubbed"] for r in results):
+    results = dict(zip(queries, await asyncio.gather(*(run(n, q) for n, q in queries.items()))))
+    failed = any(r["error"] or r["stubbed"] for r in results.values())
+    expires = time.monotonic() + (FAIL_TTL_S if failed else OK_TTL_S)
+    cached = _posthog_cache[include_team] = _PostHogBatch(expires, now, results, excluded_ids)
+    return cached
+
+
+async def _account_results(deadline: float) -> _AccountBatch:
+    if _account_cache is not None and _account_cache.expires > time.monotonic():
+        return _account_cache
+    return await _shared(_loading_accounts, "accounts", lambda: _refresh_accounts(deadline))
+
+
+async def _refresh_accounts(deadline: float) -> _AccountBatch:
+    global _account_cache
+    rows, excluded_ids, error = None, frozenset(), None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        error = "timeout"
+    else:
+        try:
+            scanned = await asyncio.wait_for(spark_accounts.account_rows(), left)
+            excluded_ids = spark_accounts.excluded_distinct_ids(scanned)
+            rows = scanned
+        except asyncio.TimeoutError:
+            error = "timeout"
+        except Exception:  # noqa: BLE001
+            error = "read failed"
+    expires = time.monotonic() + (FAIL_TTL_S if error else OK_TTL_S)
+    _account_cache = _AccountBatch(expires, rows, excluded_ids, error)
+    return _account_cache
+
+
+def _computed_at(result: dict) -> datetime | None:
+    try:
+        return _parse_ts(result.get("as_of"))
+    except ValueError:
+        return None
+
+
+async def compute(include_team: bool = False, *, days: int = 7) -> _Payload:
+    """Fetch both sources under one budget and share source reads across range changes."""
+    key = (include_team, days)
+    cached = _cache.get(key)
+    if cached is not None and cached[0] > time.monotonic():
+        return cached[1]
+
+    now = datetime.now(timezone.utc)
+    deadline = time.monotonic() + BUDGET_S
+    return await _shared(_loading_payload, key, lambda: _refresh_payload(include_team, days, now, deadline))
+
+
+async def _refresh_payload(include_team: bool, days: int, now: datetime, deadline: float) -> _Payload:
+    if include_team:
+        posthog, account_batch = await asyncio.gather(_posthog_results(True, now, deadline), _account_results(deadline))
+    else:
+        account_batch = await _account_results(deadline)
+        if account_batch.error:
+            return None, env.UNAVAILABLE, [{"domain": "dynamodb:accounts", "reason": account_batch.error}]
+        posthog = await _posthog_results(False, now, deadline, account_batch.excluded_ids)
+    results = posthog.results
+    if all(r["stubbed"] for r in results.values()):
         return None, env.UNAVAILABLE, [{"domain": "posthog", "reason": "not configured"}]
-    errors = [{"domain": f"posthog:{n}", "reason": r["error"]} for n, r in zip(queries, results) if r["error"]]
-    rows = {n: [] if r["error"] else r["results"] for n, r in zip(queries, results)}
-    data = derive(rows, datetime.now(timezone.utc))
-    computed = [_parse_ts(r["as_of"]) for r in results if r.get("as_of")]
-    if computed:  # the page says "Generated <this>": the oldest of PostHog's computations, not the time of this request
+
+    failures = {n: r["error"] or "not configured" for n, r in results.items() if r["error"] or r["stubbed"]}
+    errors = [{"domain": f"posthog:{n}", "reason": reason} for n, reason in failures.items()]
+    unavailable = {k for n in failures for k in QUERY_KEYS[n]}
+    accounts, account_error = None, account_batch.error
+    if account_batch.rows is not None:
+        try:
+            accounts = spark_accounts.accounts_from_rows(account_batch.rows, int(now.timestamp()), include_team)
+        except Exception:  # noqa: BLE001
+            account_error = "read failed"
+    if account_error:
+        errors.append({"domain": "dynamodb:accounts", "reason": account_error})
+        unavailable.add("overview")
+
+    rows = {n: [] if n in failures else r["results"] for n, r in results.items()}
+    if "conversations" in failures:
+        # Missing rows for a failed query are distinct from a successful empty result.
+        del rows["conversations"]
+
+    reported_at = _computed_at(results["conversations"])
+    # A cached batch without a valid refresh time can only use its original request cutoff.
+    snapshot = min(reported_at or posthog.fetched_at, posthog.fetched_at, now)
+    data = derive(rows, now, accounts=accounts, days=days, activity_as_of=snapshot)
+    if data["usage"] is not None:
+        data["activity_through"] = spark_usage.activity_end(snapshot).isoformat()
+    computed = [stamp for r in results.values() if (stamp := _computed_at(r)) is not None]
+    if computed:  # the oldest of PostHog's computations, not the time of this request
         data["generated_at"] = min(computed).isoformat()
-    data["unavailable"] = sorted({k for n, r in zip(queries, results) if r["error"] for k in QUERY_KEYS[n]})
+    data["unavailable"] = sorted(unavailable)
     state = env.PARTIAL if errors else env.OK
-    _cache = (time.monotonic() + (FAIL_TTL_S if errors else OK_TTL_S), data, state, errors)
-    return data, state, errors
+    expires = min(account_batch.expires, posthog.expires, time.monotonic() + (FAIL_TTL_S if errors else OK_TTL_S))
+    payload = (data, state, errors)
+    _cache[include_team, days] = (expires, payload)
+    return payload

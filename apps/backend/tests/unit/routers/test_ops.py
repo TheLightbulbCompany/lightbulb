@@ -63,3 +63,110 @@ def test_token_mint_route_is_removed(app, client):
     _as_admin(app)
     response = client.post("/api/v1/ops/token", headers=_auth("clerk-token"))
     assert response.status_code == 404
+
+
+@pytest.fixture
+def spark_sources(app, monkeypatch):
+    from core.services.ops import spark_metrics
+
+    _as_admin(app)
+    monkeypatch.setattr("core.auth.settings.PLATFORM_ADMIN_USER_IDS", "user_admin")
+    spark_metrics._cache.clear()
+    spark_metrics._posthog_cache.clear()
+    monkeypatch.setattr(spark_metrics, "_account_cache", None)
+    endpoint = AsyncMock(return_value={"results": [], "stubbed": False, "error": None})
+    accounts = AsyncMock(return_value=[])
+    monkeypatch.setattr("core.services.posthog_admin.endpoint", endpoint)
+    monkeypatch.setattr("core.services.ops.spark_accounts.account_rows", accounts)
+    yield endpoint, accounts
+    spark_metrics._cache.clear()
+    spark_metrics._posthog_cache.clear()
+
+
+def test_spark_days_param(client, spark_sources):
+    endpoint, _ = spark_sources
+    first = client.get("/api/v1/ops/spark?days=30", headers=_auth("clerk-token"))
+    assert first.status_code == 200
+    assert first.json()["data"]["overview"]["days"] == 30
+    assert first.json()["data"]["usage"]["days"] == 30
+    calls = endpoint.await_count
+    second = client.get("/api/v1/ops/spark?days=90", headers=_auth("clerk-token"))
+    assert second.json()["data"]["overview"]["days"] == 90
+    assert second.json()["data"]["usage"]["days"] == 90
+    assert endpoint.await_count == calls
+
+
+@pytest.mark.parametrize("query", ["days=14", "days=07", "team=true", "team=2"])
+def test_spark_invalid_query(client, spark_sources, query):
+    assert client.get(f"/api/v1/ops/spark?{query}", headers=_auth("clerk-token")).status_code == 422
+    for source in spark_sources:
+        source.assert_not_awaited()
+
+
+def test_spark_team_param_uses_team_endpoints(client, spark_sources):
+    endpoint, accounts = spark_sources
+    assert client.get("/api/v1/ops/spark?team=1", headers=_auth("clerk-token")).status_code == 200
+    assert endpoint.await_args_list and all(call.args[0].endswith("_team") for call in endpoint.await_args_list)
+    accounts.assert_awaited_once_with()
+
+
+def test_spark_uses_conversation_snapshot_and_current_account_time(client, spark_sources):
+    from datetime import UTC, datetime
+
+    endpoint, accounts = spark_sources
+    snapshot = datetime(2026, 11, 24, 10, 55, tzinfo=UTC)
+    accounts.return_value = [
+        {
+            "user_id": "user_example",
+            "email": "example@example.test",
+            "os_created_at": int(snapshot.timestamp()) + 60,
+        }
+    ]
+
+    async def posthog(stem, *_args, **_kwargs):
+        if stem.endswith("_conversations"):
+            return {
+                "results": [
+                    ["person", "", "", "2026-11-24", 9, 0, 0, 1],
+                    ["person", "", "", "2026-11-24", 10, 0, 0, 2],
+                ],
+                "as_of": snapshot.isoformat(),
+                "stubbed": False,
+                "error": None,
+            }
+        return {"results": [], "as_of": "2026-11-23T10:00:00Z", "stubbed": False, "error": None}
+
+    endpoint.side_effect = posthog
+    response = client.get("/api/v1/ops/spark", headers=_auth("clerk-token"))
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"data", "freshness_ts", "source_state", "errors"}
+    data = body["data"]
+    assert data["activity_through"] == "2026-11-24T10:00:00+00:00"
+    assert data["generated_at"] == "2026-11-23T10:00:00+00:00"
+    assert data["overview"]["tiles"]["users"]["value"] == 1
+    assert data["overview"]["tiles"]["conversations"]["value"] == 1
+    assert data["usage"]["voice_vs_typed"] == {"voice": 0, "typed": 1}
+
+
+def test_spark_accounts_failure_blocks_default_metrics_and_preserves_team_usage(client, spark_sources):
+    endpoint, accounts = spark_sources
+    accounts.side_effect = RuntimeError("private database details")
+    response = client.get("/api/v1/ops/spark", headers=_auth("clerk-token"))
+    assert response.status_code == 200
+    assert response.json()["source_state"] == "unavailable"
+    assert response.json()["data"] is None
+    assert response.json()["errors"] == [{"domain": "dynamodb:accounts", "reason": "read failed"}]
+    endpoint.assert_not_awaited()
+
+    response = client.get("/api/v1/ops/spark?team=1", headers=_auth("clerk-token"))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["source_state"] == "partial"
+    assert body["errors"] == [{"domain": "dynamodb:accounts", "reason": "read failed"}]
+    assert body["data"]["unavailable"] == ["overview"]
+    assert body["data"]["overview"] is None
+    assert body["data"]["usage"]["voice_vs_typed"] == {"voice": 0, "typed": 0}
+    assert body["data"]["downloads"] == []
+    assert "private database details" not in response.text
+    accounts.assert_awaited_once_with()

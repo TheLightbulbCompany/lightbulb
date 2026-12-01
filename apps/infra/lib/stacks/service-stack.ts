@@ -128,6 +128,14 @@ export class ServiceStack extends cdk.Stack {
       }),
     );
 
+    this.taskRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "SparkAccountSnapshot",
+        actions: ["dynamodb:Scan"],
+        resources: [tableArn("users")],
+      }),
+    );
+
     // The stage CMK encrypts the DynamoDB tables, the secrets and the Spark store.
     this.taskRole.addToPolicy(
       new iam.PolicyStatement({
@@ -227,12 +235,14 @@ export class ServiceStack extends cdk.Stack {
               "user_3JISO0QYSpiaupJII105uDWMApg",
               "user_3IEMUT2a1z8za7m4lnFzpdZrccc",
             ].join(","),
-      // Accounts the Spark metrics leave out, besides the admins above. Comma-separated; dev stays empty.
+      // Accounts the Spark metrics leave out, besides the admins above. Private test IDs are
+      // supplied at synth. Dev stays empty.
       SPARK_INTERNAL_USER_IDS:
         env === "prod"
           ? [
               "user_3LwHy8lvhauuQFd8bmuhNwkowOr", // a team member's personal sign-in
-            ].join(",")
+              process.env.SPARK_ADDITIONAL_INTERNAL_USER_IDS_PROD,
+            ].filter(Boolean).join(",")
           : "",
       WEBHOOK_DEDUP_TABLE: tableName(env, "webhook-event-dedup"),
       CORS_ORIGINS:
@@ -291,8 +301,8 @@ export class ServiceStack extends cdk.Stack {
       POSTHOG_HOST: "https://us.posthog.com",
       POSTHOG_PROJECT_ID: "380894",
       // PostHog project (phc_) INGESTION key for server-side capture. Write-only and public (the
-      // same key the frontend ships), so it lives in the plain env block, NOT secrets.
-      POSTHOG_PROJECT_WRITE_KEY: "phc_nzqnGGPwHfrKycptH3TViSAo3uaxT8CHAXovvHnBGEma",
+      // same key the frontend ships). An empty key disables the bridge in dev.
+      POSTHOG_PROJECT_WRITE_KEY: env === "prod" ? "phc_nzqnGGPwHfrKycptH3TViSAo3uaxT8CHAXovvHnBGEma" : "",
     };
 
     const secret = (envName: string, id: string, name: string) =>

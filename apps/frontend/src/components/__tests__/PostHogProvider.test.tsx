@@ -72,6 +72,7 @@ describe("PostHogProvider", () => {
   const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     if (originalKey === undefined) {
       delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
     } else {
@@ -91,6 +92,7 @@ describe("PostHogProvider", () => {
     mockStartRecording.mockClear();
     document.body.classList.remove("ph-no-capture");
     window.history.replaceState({}, "", "/");
+    vi.stubGlobal("location", { ...window.location, hostname: "thelightbulb.company" });
     mockRouterState.pathname = "/";
     mockRouterState.search = "";
     mockClerkState.isSignedIn = false;
@@ -112,6 +114,25 @@ describe("PostHogProvider", () => {
 
     expect(mockInit).not.toHaveBeenCalled();
   });
+
+  it.each(["dev.thelightbulb.company", "admin.dev.thelightbulb.company", "preview.vercel.app", "localhost"])(
+    "renders children without initializing or identifying on %s even when a key is present",
+    async (hostname) => {
+      process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
+      vi.stubGlobal("location", { ...window.location, hostname });
+      mockClerkState.isSignedIn = true;
+      mockClerkState.userId = "user_test_123";
+
+      const mod = await import("../PostHogProvider");
+      render(<mod.PostHogProvider><div>child content</div></mod.PostHogProvider>);
+
+      expect(screen.getByText("child content")).toBeInTheDocument();
+      expect(mockInit).not.toHaveBeenCalled();
+      expect(mockIdentify).not.toHaveBeenCalled();
+      window.dispatchEvent(new ErrorEvent("error", { message: "Synthetic error" }));
+      expect(mockCaptureException).not.toHaveBeenCalled();
+    },
+  );
 
   it("initializes PostHog with session_recording + same-origin api_host when key is set", async () => {
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
@@ -267,14 +288,14 @@ describe("PostHogProvider", () => {
     });
   });
 
-  it("registers environment=dev on a non-product host (jsdom localhost) and re-registers it after reset() on sign-out", async () => {
+  it("registers the production environment and re-registers it after reset() on sign-out", async () => {
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test_key_123";
     mockClerkState.isSignedIn = true;
     mockClerkState.userId = "user_123";
 
     const mod = await import("../PostHogProvider");
     const { rerender } = render(<mod.PostHogProvider><div>child</div></mod.PostHogProvider>);
-    expect(mockRegister).toHaveBeenCalledWith(expect.objectContaining({ environment: "dev" }));
+    expect(mockRegister).toHaveBeenCalledWith(expect.objectContaining({ environment: "prod" }));
     mockRegister.mockClear();
 
     // reset() clears super properties on sign-out — environment must be re-registered.
@@ -282,6 +303,6 @@ describe("PostHogProvider", () => {
     mockClerkState.userId = null;
     rerender(<mod.PostHogProvider><div>child</div></mod.PostHogProvider>);
     expect(mockReset).toHaveBeenCalledTimes(1);
-    expect(mockRegister).toHaveBeenCalledWith(expect.objectContaining({ environment: "dev" }));
+    expect(mockRegister).toHaveBeenCalledWith(expect.objectContaining({ environment: "prod" }));
   });
 });

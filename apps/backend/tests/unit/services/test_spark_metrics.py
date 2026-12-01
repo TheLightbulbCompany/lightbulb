@@ -2,7 +2,9 @@
 
 import asyncio
 import os
+import re
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -12,6 +14,7 @@ os.environ.setdefault("CLERK_ISSUER", "https://test.clerk.accounts.dev")
 from core.services.ops import spark_metrics as sm  # noqa: E402
 
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)  # Tuesday; current week = 2026-11-23 (partial)
+REAL_ACCOUNT_ROWS = sm.spark_accounts.account_rows
 
 
 def _ok(results):
@@ -19,10 +22,14 @@ def _ok(results):
 
 
 @pytest.fixture(autouse=True)
-def _no_cache():
-    sm._cache = None
+def _no_cache(monkeypatch):
+    sm._cache.clear()
+    sm._posthog_cache.clear()
+    monkeypatch.setattr(sm, "_account_cache", None)
+    monkeypatch.setattr(sm.spark_accounts, "account_rows", AsyncMock(return_value=[]))
     yield
-    sm._cache = None
+    sm._cache.clear()
+    sm._posthog_cache.clear()
 
 
 def install(
@@ -86,7 +93,53 @@ def test_internal_filter_excludes_by_person_and_drops_unsafe_ids():
     assert "'user_a'" in f and "'user_admin'" in f and "1=1" not in f
 
 
-def test_installs_are_released_first_launches_and_usage_needs_an_account():
+def test_internal_filter_excludes_company_domain_insensitively_without_configured_ids(monkeypatch):
+    monkeypatch.setattr(sm.settings, "SPARK_INTERNAL_USER_IDS", "")
+    monkeypatch.setattr(sm.settings, "PLATFORM_ADMIN_USER_IDS", "")
+    assert (
+        "person_id not in (select id from persons "
+        "where endsWith(lower(toString(properties.email)), '@thelightbulb.company'))"
+    ) in sm._internal_filter()
+
+
+def test_build_queries_team_skips_internal_filter(monkeypatch):
+    monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
+    excluded = sm._internal_filter()
+    default = sm.build_queries()
+    including_team = sm.build_queries(include_team=True)
+    assert default.keys() == including_team.keys()
+    for name, query in default.items():
+        assert excluded in query, name
+        assert excluded not in including_team[name], name
+        assert "properties.environment = 'prod'" in including_team[name], name
+
+
+@pytest.mark.asyncio
+async def test_compute_team_uses_separate_endpoints_and_cache(monkeypatch):
+    monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
+
+    async def fake(stem, sql, **_):
+        if stem == "spark_prod_downloads_team":
+            return _ok([["hero", 7]])
+        return _ok([])
+
+    with patch("core.services.posthog_admin.endpoint", AsyncMock(side_effect=fake)) as endpoint:
+        team, _, _ = await sm.compute(include_team=True)
+        assert team["downloads"] == [{"key": "hero", "count": 7}]
+        assert {c.args[0] for c in endpoint.await_args_list} == {f"spark_prod_{n}_team" for n in sm.build_queries()}
+
+        endpoint.reset_mock()
+        default, _, _ = await sm.compute()
+        assert default["downloads"] == []
+        assert {c.args[0] for c in endpoint.await_args_list} == {f"spark_prod_{n}" for n in sm.build_queries()}
+
+        endpoint.reset_mock()
+        assert (await sm.compute(include_team=True))[0] == team
+        assert (await sm.compute())[0] == default
+        endpoint.assert_not_awaited()
+
+
+def test_installs_are_released_first_launches_and_legacy_usage_needs_an_account():
     f = sm._account_filter()
     qs = sm.build_queries()
     first = (
@@ -96,14 +149,14 @@ def test_installs_are_released_first_launches_and_usage_needs_an_account():
     assert "if(" + f + ", 1, 0) as has_account" in qs["installs"]  # "signed in" = the person owns an account
     assert "countIf(e.event = 'signin_completed'" not in qs["installs"]
     for name, q in qs.items():
-        if name not in ("installs", "downloads"):
+        if name not in ("installs", "downloads", "conversations"):
             assert f in q, name  # usage: signed-in people only
     assert f not in qs["downloads"] and sm._release_install() not in qs["downloads"]
 
 
-def test_queries_define_human_task_bound_scans_and_count_at_most_thirteen():
+def test_queries_define_human_task_and_bound_scans():
     qs = sm.build_queries()
-    assert len(qs) <= 15  # 12 + `signals` + `trials` + `invites`
+    assert len(qs) <= 16  # legacy queries plus conversations
     for name in ("doers_weekly", "doers_7d", "success_weekly", "success_version"):
         assert "!= 'automation'" in qs[name], name
     assert ">= 2" in qs["doers_weekly"] and "uniq(toDate(toTimeZone(timestamp, 'UTC')))" in qs["doers_weekly"]
@@ -234,7 +287,7 @@ async def test_failed_query_degrades_only_its_sections_and_is_cached_briefly():
     assert state == "partial" and errors == [{"domain": "posthog:downloads", "reason": "timeout"}]
     assert data["unavailable"] == ["downloads"] and data["wad"]["last7"] == 0  # other sections still there
     assert mock.await_count == calls  # failure served from the 60s cache
-    assert sm._cache[0] - __import__("time").monotonic() <= sm.FAIL_TTL_S
+    assert sm._cache[(False, 7)][0] - __import__("time").monotonic() <= sm.FAIL_TTL_S
 
 
 @pytest.mark.asyncio
@@ -260,9 +313,9 @@ async def test_compute_runs_three_queries_at_a_time():
 async def test_a_query_that_cannot_start_inside_the_budget_is_a_timeout_and_is_not_sent(monkeypatch):
     monkeypatch.setattr(sm, "BUDGET_S", 0.0)
     with patch("core.services.posthog_admin.endpoint", AsyncMock(return_value=_ok([]))) as mock:
-        data, state, errors = await sm.compute()
+        data, state, errors = await sm.compute(include_team=True)
     assert mock.await_count == 0 and state == "partial"
-    assert {e["reason"] for e in errors} == {"timeout"} and len(errors) == len(sm.QUERY_KEYS)
+    assert {e["reason"] for e in errors} == {"timeout"} and len(errors) == len(sm.QUERY_KEYS) + 1
     assert set(data["unavailable"]) == {k for keys in sm.QUERY_KEYS.values() for k in keys}
 
 
@@ -293,7 +346,8 @@ async def test_each_query_gets_the_time_left_in_the_budget_never_more_than_its_o
         await sm.compute()
     assert all(0 < c.kwargs["timeout_s"] <= 4.0 for c in mock.await_args_list)
     monkeypatch.setattr(sm, "BUDGET_S", 600.0)
-    sm._cache = None
+    sm._cache.clear()
+    sm._posthog_cache.clear()
     with patch("core.services.posthog_admin.endpoint", AsyncMock(return_value=_ok([]))) as mock:
         await sm.compute()
     assert {c.kwargs["timeout_s"] for c in mock.await_args_list} == {sm.QUERY_TIMEOUT_S}
@@ -631,6 +685,15 @@ def test_signals_crash_versions_and_updates():
     assert s["updates"] == [{"to_version": "1.10", "installs_30d": 2}, {"to_version": "1.9", "installs_30d": 1}]
 
 
+def test_signals_omit_versions_without_people_in_the_last_seven_days():
+    older_open = ["app_opened", "1.0", 5, 2, 0, 0]
+    recent_open = ["app_opened", "1.1", 3, 1, 1, 0]
+    assert sm.derive(_rows(signals=[older_open, recent_open]), NOW)["signals"]["versions"] == [
+        {"version": "1.1", "people_7d": 1},
+    ]
+    assert sm.derive(_rows(signals=[older_open]), NOW)["signals"]["versions"] is None
+
+
 def test_signals_parts_are_none_until_their_events_exist():
     assert sm.derive(_rows(), NOW)["signals"] == {
         "stopped": None,
@@ -765,6 +828,35 @@ def test_invites_totals_and_per_referrer_table():
     assert [r["email"] for r in i["referrers"]] == ["a@x.co", None, "b@x.co"]
 
 
+def test_invites_counts_external_friends_without_exposing_excluded_referrers():
+    rows = _rows(
+        invites=[
+            ["friend", "", "", 1, 1, 1],
+            ["friend", "user_external", "outside@example.com", 1, 0, 0],
+        ]
+    )
+    invites = sm.derive(rows, NOW)["invites"]
+    assert invites["invited"] == 2
+    assert invites["signed_in"] == {"k": 2, "n": 2}
+    assert invites["first_task"] == invites["subscribed"] == {"k": 1, "n": 2}
+    assert invites["referrers"] == [
+        {"email": "outside@example.com", "copies": 0, "friends": 1, "tasks": 0, "paying": 0}
+    ]
+
+
+def test_invites_default_filters_the_referrer_identity_lookup(monkeypatch):
+    monkeypatch.setattr(sm.settings, "SPARK_INTERNAL_USER_IDS", "user_team")
+    query = " ".join(sm.build_queries()["invites"].split())
+    team_query = " ".join(sm.build_queries(include_team=True)["invites"].split())
+    assert (
+        "left join (select person_id, distinct_id from person_distinct_ids "
+        f"where {sm._internal_filter()}) as d on d.distinct_id = f.ref"
+    ) in query
+    assert "select 'friend', coalesce(d.distinct_id, '')," in query
+    assert "select 'friend', f.ref," in team_query
+    assert sm._internal_filter() not in team_query
+
+
 def test_trials_and_invites_queries_read_the_new_events_with_the_team_filter():
     qs = sm.build_queries()
     assert "'trial_started'" in qs["trials"] and "interval 60 day" in qs["trials"]
@@ -772,3 +864,261 @@ def test_trials_and_invites_queries_read_the_new_events_with_the_team_filter():
         assert e in qs["invites"]
     assert f"limit {sm.INSTALL_CAP}" in qs["trials"]
     assert qs["invites"].count("person_id not in") >= 3 or "1 = 1" in qs["invites"]
+
+
+def test_conversations_query_shape(monkeypatch):
+    monkeypatch.setattr(sm.settings, "ENVIRONMENT", "prod")
+    monkeypatch.setattr(sm.settings, "SPARK_INTERNAL_USER_IDS", "user_team")
+    query = " ".join(sm.build_queries()["conversations"].split())
+    team_query = " ".join(sm.build_queries(include_team=True)["conversations"].split())
+
+    assert sm.QUERY_KEYS["conversations"] == ("overview", "usage")
+    assert query.startswith(
+        "select c.person_id, coalesce(d.uid, '') as uid, coalesce(p.email, '') as email, "
+        "c.day, c.hour, c.voice_sessions, c.voice_s, c.typed"
+    )
+    assert "event = 'voice_session_ended' and toInt(properties.seconds) > 0" in query
+    assert "toString(properties.ended_reason), '') != 'signed_out'" in query
+    assert "event = 'task_started' and toString(properties.source) = 'typed'" in query
+    assert "toString(properties.product) = 'spark'" in query
+    assert "properties.environment = 'prod'" in query and "properties.$host in" in query
+    assert "timestamp >= now() - interval 400 day" in query
+    assert "toDate(toTimeZone(timestamp, 'UTC'))" in query
+    assert "toHour(toTimeZone(timestamp, 'UTC'))" in query
+    assert "group by person_id, day, hour" in query
+    assert "limit 50000" in query
+    assert sm._internal_filter() in query and sm._internal_filter() not in team_query
+    assert sm._account_filter() not in query and sm._account_filter() not in team_query
+
+    # Use the resolved person's current Clerk id even when all event rows came from an anonymous install.
+    assert (
+        "left join (select person_id, max(distinct_id) as uid from person_distinct_ids "
+        "where startsWith(distinct_id, 'user_') group by person_id) as d on d.person_id = c.person_id"
+    ) in query
+    assert "left join (select id, toString(properties.email) as email from persons) as p on p.id = c.person_id" in query
+
+
+@pytest.mark.asyncio
+async def test_conversations_query_at_cap_marks_usage_and_overview_unavailable(monkeypatch):
+    monkeypatch.setattr(sm, "CONVERSATION_CAP", 2, raising=False)
+
+    async def endpoint(stem, query, **kwargs):
+        return (
+            _ok([["person", "", "", "2026-11-24", hour, 0, 0, 1] for hour in range(2)])
+            if stem.endswith("_conversations")
+            else _ok([])
+        )
+
+    with patch.object(sm.posthog_admin, "endpoint", side_effect=endpoint):
+        data, state, errors = await sm.compute()
+
+    assert state == "partial"
+    assert data["unavailable"] == ["overview", "usage"]
+    assert errors == [{"domain": "posthog:conversations", "reason": "conversation row limit reached"}]
+    assert data["overview"] is None and data["usage"] is None
+    assert "activity_through" not in data
+
+
+@pytest.mark.asyncio
+async def test_team_accounts_and_posthog_start_in_parallel_and_accounts_timeout_leaves_usage(monkeypatch):
+    monkeypatch.setattr(sm, "BUDGET_S", 0.1)
+    account_started = asyncio.Event()
+    posthog_started = asyncio.Event()
+
+    async def accounts(*_args, **_kwargs):
+        account_started.set()
+        await posthog_started.wait()
+        await asyncio.Future()
+
+    async def posthog(*_args, **_kwargs):
+        posthog_started.set()
+        await account_started.wait()
+        return _ok([])
+
+    monkeypatch.setattr(sm.spark_accounts, "account_rows", accounts)
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", posthog)
+    data, state, errors = await sm.compute(include_team=True)
+    assert state == "partial"
+    assert errors == [{"domain": "dynamodb:accounts", "reason": "timeout"}]
+    assert data["unavailable"] == ["overview"]
+    assert data["usage"] is not None
+
+
+@pytest.mark.asyncio
+async def test_overlapping_ranges_share_posthog_batch_and_account_snapshot(monkeypatch):
+    release = asyncio.Event()
+    posthog_started = asyncio.Event()
+
+    async def posthog(*_args, **_kwargs):
+        posthog_started.set()
+        await release.wait()
+        return _ok([])
+
+    endpoint = AsyncMock(side_effect=posthog)
+    accounts = AsyncMock(return_value=[])
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", endpoint)
+    monkeypatch.setattr(sm.spark_accounts, "account_rows", accounts)
+    first = asyncio.create_task(sm.compute(days=7))
+    await posthog_started.wait()
+    same_range = asyncio.create_task(sm.compute(days=7))
+    other_range = asyncio.create_task(sm.compute(days=30))
+    release.set()
+    first, same_range, other_range = await asyncio.gather(first, same_range, other_range)
+    assert first == same_range
+    assert other_range[0]["usage"]["days"] == 30
+    assert endpoint.await_count == len(sm.QUERY_KEYS)
+    assert accounts.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_first_waiter_keeps_the_shared_refresh_alive(monkeypatch):
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def posthog(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return _ok([])
+
+    endpoint = AsyncMock(side_effect=posthog)
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", endpoint)
+    first = asyncio.create_task(sm.compute())
+    await started.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+
+    _, state, _ = await sm.compute()
+    assert state == "ok"
+    assert endpoint.await_count == len(sm.QUERY_KEYS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_pending_alias", [False, True])
+async def test_authoritative_company_account_excludes_voice_and_install_history_without_posthog_email(
+    monkeypatch, has_pending_alias
+):
+    user = "user_example_company"
+    linked = "ba81e000-370c-412c-8442-aaaabbbbcccc"
+    pending_alias = "ba81e000-370c-412c-8442-ddddeeeeffff"
+    company = {
+        "user_id": user,
+        "email": "employee@TheLightbulb.Company",
+        "os_created_at": 1_000,
+        "os_install_ids": {pending_alias, "invalid"},
+    }
+    pages = AsyncMock(
+        side_effect=[
+            {"Items": [], "LastEvaluatedKey": {"user_id": "user_example_after"}},
+            {"Items": [company]},
+        ]
+    )
+
+    async def scan(_method, **kwargs):
+        page = await pages(**kwargs)
+        fields = {part.strip() for part in kwargs["ProjectionExpression"].split(",")}
+        return {**page, "Items": [{k: v for k, v in row.items() if k in fields} for row in page["Items"]]}
+
+    monkeypatch.setattr(sm.spark_accounts, "get_table", lambda _name: SimpleNamespace(scan=object()))
+    monkeypatch.setattr(sm.spark_accounts, "run_in_thread", scan)
+    monkeypatch.setattr(sm.spark_accounts, "account_rows", REAL_ACCOUNT_ROWS)
+    monkeypatch.setattr(sm.settings, "SPARK_INTERNAL_USER_IDS", "")
+    monkeypatch.setattr(sm.settings, "PLATFORM_ADMIN_USER_IDS", "")
+    day = datetime.now(timezone.utc) - timedelta(days=1)
+    usage = [
+        (user, "company", user, 1, 30, 0),
+        (linked, "company", user, 0, 0, 1),
+    ]
+    if has_pending_alias:
+        usage.append((pending_alias, "install", "", 0, 0, 1))
+
+    async def query(stem, sql, **_kwargs):
+        if not stem.removesuffix("_team").endswith("_conversations"):
+            return _ok([])
+        direct = re.search(r"distinct_id not in \(([^)]+)\)", sql)
+        aliases = re.search(
+            r"person_id not in \(select person_id from person_distinct_ids where distinct_id in \(([^)]+)\)", sql
+        )
+        # The aliased install has no email or literal match, but its PostHog person owns the Clerk id.
+        # The other install has no PostHog person mapping yet and is excluded by its event distinct ID.
+        known_ids = {"company": {user, linked}, "install": set()}
+        rows = [
+            [person, uid, "", day.date().isoformat(), 10, voice, seconds, typed]
+            for distinct, person, uid, voice, seconds, typed in usage
+            if not (direct and f"'{distinct}'" in direct[1])
+            and not (aliases and any(f"'{value}'" in aliases[1] for value in known_ids[person]))
+        ]
+        return _ok(rows)
+
+    endpoint = AsyncMock(side_effect=query)
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", endpoint)
+    default, default_state, _ = await sm.compute()
+    team, team_state, _ = await sm.compute(include_team=True)
+    assert default_state == team_state == "ok"
+    assert default["overview"]["tiles"]["users"]["value"] == 0
+    assert default["overview"]["tiles"]["active"]["value"] == 0
+    assert default["usage"]["voice_vs_typed"] == {"voice": 0, "typed": 0}
+    assert team["overview"]["tiles"]["users"]["value"] == 1
+    assert team["overview"]["tiles"]["active"]["value"] == 1 + has_pending_alias
+    assert team["usage"]["voice_vs_typed"] == {"voice": 1, "typed": 1 + has_pending_alias}
+    assert pages.await_count == 2
+    for call in endpoint.await_args_list:
+        stem, sql = call.args
+        if stem.endswith("_team"):
+            assert user not in sql and pending_alias not in sql
+        else:
+            assert f"'{user}'" in sql and f"'{pending_alias}'" in sql
+            assert "'invalid'" not in sql
+            assert "person_id not in (select person_id from person_distinct_ids" in sql
+            if stem.endswith("_invites"):
+                assert "from person_distinct_ids where" in sql.split("as f", 1)[1]
+
+
+@pytest.mark.asyncio
+async def test_refresh_rechecks_exclusions_before_reusing_still_fresh_posthog_rows(monkeypatch):
+    tick = 100.0
+    monkeypatch.setattr(sm, "time", SimpleNamespace(monotonic=lambda: tick))
+    changed = "user_example_changed"
+    accounts = AsyncMock(
+        side_effect=[
+            [],
+            [{"user_id": changed, "email": "employee@thelightbulb.company"}],
+            RuntimeError("private database details"),
+        ]
+    )
+
+    async def posthog(*_args, **_kwargs):
+        nonlocal tick
+        tick += 0.01
+        return _ok([])
+
+    endpoint = AsyncMock(side_effect=posthog)
+    monkeypatch.setattr(sm.spark_accounts, "account_rows", accounts)
+    monkeypatch.setattr(sm.posthog_admin, "endpoint", endpoint)
+
+    assert (await sm.compute())[1] == "ok"
+    assert (await sm.compute(include_team=True))[1] == "ok"
+    assert accounts.await_count == 1
+    assert endpoint.await_count == 2 * len(sm.QUERY_KEYS)
+
+    tick = 100 + sm.OK_TTL_S
+    endpoint.reset_mock()
+    one, two = await asyncio.gather(sm.compute(days=30), sm.compute(days=90))
+    assert one[1] == two[1] == "ok"
+    assert accounts.await_count == 2
+    assert endpoint.await_count == len(sm.QUERY_KEYS)
+    assert all(f"'{changed}'" in call.args[1] for call in endpoint.await_args_list)
+    endpoint.reset_mock()
+    assert (await sm.compute(include_team=True, days=90))[1] == "ok"
+    endpoint.assert_not_awaited()
+
+    tick = 100 + 2 * sm.OK_TTL_S - 0.01
+    assert (await sm.compute(days=30))[1] == "ok"
+    assert accounts.await_count == 2
+    tick += 0.01
+    data, state, errors = await sm.compute(days=30)
+    assert data is None and state == "unavailable"
+    assert errors == [{"domain": "dynamodb:accounts", "reason": "read failed"}]
+    assert accounts.await_count == 3
+    endpoint.assert_not_awaited()

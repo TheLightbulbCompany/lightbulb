@@ -21,6 +21,9 @@ VERSION = re.compile(r"[0-9]{1,4}(\.[0-9]{1,4}){0,3}([-+][0-9A-Za-z.]{1,16})?")
 OS_VERSION = re.compile(r"[0-9]{1,5}(\.[0-9]{1,5}){0,3}")
 # A delegation id from the engine's newId("dlg"): the prefix, then base-36 time and random characters.
 TASK_ID = re.compile(r"dlg_[0-9a-z]{10,24}")
+# What ended a sign-in: Clerk's own error code, or the app's fixed token for an OS or SDK error. An identifier, never
+# a sentence, an address or anything the person typed.
+FAIL_CODE = re.compile(r"[a-z0-9_]{1,64}")
 NS = uuid.uuid5(uuid.NAMESPACE_URL, "lightbulb:spark")
 
 
@@ -96,6 +99,13 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
     "app_opened": {},
     "signin_started": {"method": _METHOD},
     "signin_completed": {"method": _METHOD, "is_new_account": _bool},
+    # A sign-in step that ended with no session: how it ended, the code behind it, and how long after the press.
+    "signin_failed": {
+        "method": _METHOD,
+        "reason": _enum("cancelled", "replaced", "offline", "clerk", "no_session", "other"),
+        "code": _match(FAIL_CODE),
+        "seconds": _seconds,
+    },
     "brain_signin_started": {"provider": _PROVIDER, "needed_download": _bool},
     "brain_chosen": {"provider": _PROVIDER},
     "permission_granted": {"permission": _PERMISSION},

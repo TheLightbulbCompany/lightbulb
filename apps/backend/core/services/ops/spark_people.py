@@ -42,6 +42,7 @@ _LABELS = {
     "app_first_launch": "Installed Spark",
     "app_opened": "Opened Spark",
     "signin_completed": "Signed in",
+    "signin_failed": "Sign-in failed",
     "onboarding_completed": "Finished setup",
     "first_conversation": "First conversation",
     "conversation_started": "Started conversation",

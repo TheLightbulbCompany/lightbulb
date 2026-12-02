@@ -30,6 +30,7 @@ VALID = {
     "app_opened": {},
     "signin_started": {"method": "apple"},
     "signin_completed": {"method": "google", "is_new_account": True},
+    "signin_failed": {"method": "google", "reason": "clerk", "code": "form_password_incorrect", "seconds": 4},
     "brain_signin_started": {"provider": "chatgpt", "needed_download": False},
     "brain_chosen": {"provider": "claude"},
     "permission_granted": {"permission": "screen_recording"},
@@ -183,6 +184,7 @@ ENGINE_TABLE = {
     "problem_raised": ["kind"],
     "referral_link_copied": [],
     "signin_completed": ["is_new_account", "method"],
+    "signin_failed": ["code", "method", "reason", "seconds"],
     "signin_started": ["method"],
     "task_completed": ["provider", "seconds_bucket", "source", "task_id"],
     "task_failed": ["provider", "reason", "source", "task_id"],
@@ -202,6 +204,7 @@ ENUMS = {  # the canonical values of each new enum; the engine sends exactly the
     ("task_completed", "seconds_bucket"): ["lt10", "lt30", "lt120", "lt600", "gte600"],
     ("onboarding_step", "step"): ["sign_in", "brain", "permissions", "say_hi"],
     ("onboarding_step", "action"): ["shown", "completed", "skipped"],
+    ("signin_failed", "reason"): ["cancelled", "replaced", "offline", "clerk", "no_session", "other"],
     ("brain_signin_failed", "provider"): ["chatgpt", "claude"],
     ("brain_signin_failed", "reason"): ["signin", "timeout", "download", "offline", "space", "no_plan"],
     ("permission_prompted", "permission"): ["microphone", "accessibility", "screen_recording"],
@@ -248,6 +251,18 @@ def test_task_id_accepts_dlg_ids(v):
 )
 def test_task_id_rejects_everything_else(v):
     assert not spark_events.APP_EVENTS["task_started"]["task_id"](v)
+
+
+@pytest.mark.parametrize("v", ["none", "form_password_incorrect", "web_start", "nsurlerrordomain_1009", "a" * 64])
+def test_a_signin_failure_code_is_an_identifier(v):
+    assert spark_events.APP_EVENTS["signin_failed"]["code"](v)
+
+
+@pytest.mark.parametrize(
+    "v", ["", "a" * 65, "Wrong password", "form-password", "a b", "jane@example.com", "x\n", None, 5]
+)
+def test_a_signin_failure_code_is_never_a_sentence(v):
+    assert not spark_events.APP_EVENTS["signin_failed"]["code"](v)
 
 
 @pytest.mark.parametrize("event", ["task_completed", "task_failed"])

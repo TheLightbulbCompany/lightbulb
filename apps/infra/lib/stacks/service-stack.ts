@@ -236,7 +236,7 @@ export class ServiceStack extends cdk.Stack {
         env === "prod"
           ? [
               "user_3IROHYIZPPS1G7ISXhjsnnKBEMX",
-              "user_3HmnXQdFUk2pP2Zjw4HEGkefcNM",
+              "user_3Mw4DAo5J2ku6f0mWgwpfkYbJaR",
               "user_3J8t0Yp76auS131Lk9ov9YCc5We",
               "user_3I8s15Ex1b9xin0keAJTMcoipm2",
               "user_3H3vhcZzM4vaNCe17zs0XXIrTMW",
@@ -250,7 +250,7 @@ export class ServiceStack extends cdk.Stack {
       SPARK_INTERNAL_USER_IDS:
         env === "prod"
           ? [
-              "user_3LwHy8lvhauuQFd8bmuhNwkowOr", // a team member's personal sign-in
+              "user_3Mw5fOJnP5VQXSlLJMlqtTlpUfv", // a team member's personal sign-in
             ].join(",")
           : "",
       WEBHOOK_DEDUP_TABLE: tableName(env, "webhook-event-dedup"),

@@ -104,6 +104,20 @@ describe("/os on a phone", () => {
     expect(capture).toHaveBeenCalledWith("spark_download_clicked", { source: "os_hero", platform: "windows" });
   });
 
+  it("a Windows PC reads PC wording and the Ctrl+Win key", async () => {
+    ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142.0 Safari/537.36");
+    s.signedIn = false;
+    vi.stubEnv("SPARK_SHORT_PAGE", "");
+    const { container } = render(await OsPage());
+    const text = container.textContent ?? "";
+    expect(text).toContain("Talk to your PC.");
+    expect(text).toContain("Hold Ctrl+Win, say it, and Spark does it.");
+    expect(text).toContain("stay on your PC.");
+    expect(text).not.toMatch(/your Mac|Hold fn/);
+    expect(container.querySelector("#fnkey")?.textContent).toBe("ctrl + win");
+    vi.unstubAllEnvs();
+  });
+
   it("a Mac still gets the downloads", async () => {
     ua(MAC);
     render(await OsPage());

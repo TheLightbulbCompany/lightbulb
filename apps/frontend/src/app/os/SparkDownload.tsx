@@ -87,6 +87,12 @@ export function useOnWindows(): boolean {
   return useSyncExternalStore(never, () => isWindowsAgent(navigator.userAgent), () => false);
 }
 
+// The Mac wording in the server HTML, the PC wording once a Windows browser is seen. For the landing page's
+// sentences that name the computer or its keys.
+export function ForPc({ mac, pc }: { mac: React.ReactNode; pc: React.ReactNode }) {
+  return <>{useOnWindows() ? pc : mac}</>;
+}
+
 export function useOnPhone(): boolean {
   return useSyncExternalStore(
     never,

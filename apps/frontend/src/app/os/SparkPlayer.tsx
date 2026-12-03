@@ -29,7 +29,7 @@ const SCENES: Record<number, Line[]> = {
     L(0.86, SAYING, "Done. Your beat's playing.", null, null, true),
   ],
   5: [L(0, HEARD, "Set me up.", 0.04, 0.12), L(0.12, DOING, "Set me up."), L(0.86, SAYING, "All set. Say hi any time.", null, null, true)],
-  6: [L(0, HEARD, "Where do my files go?", 0.08, 0.2), L(0.2, DOING, "Where do my files go?"), L(0.62, SAYING, "Nowhere. They stay on your Mac.", null, null, true)],
+  6: [L(0, HEARD, "Where do my files go?", 0.08, 0.2), L(0.2, DOING, "Where do my files go?"), L(0.62, SAYING, "Nowhere. They stay on your computer.", null, null, true)],
 };
 // Spark acts in scenes 1 to 6 only; the questions, the closing and the footer stay still.
 const LAST = 6;
@@ -391,8 +391,7 @@ function start(): (() => void) | undefined {
     spoken = $("spoken"),
     doneEl = $("done");
   // 3
-  const fnkey = $("fnkey"),
-    wave = $("wave"),
+  const wave = $("wave"),
     live = $("live"),
     slot3 = $("slot3");
   const waveBars = add(wave, "b", 14);
@@ -605,7 +604,8 @@ function start(): (() => void) | undefined {
     {
       const p = P[3],
         held = p >= 0.06 && p < 0.66;
-      fnkey.classList.toggle("down", held);
+      // Looked up each frame: on a PC the key is swapped for the Ctrl+Win one after hydration.
+      $("fnkey")?.classList.toggle("down", held);
       const tp = seg(p, 0.1, 0.3);
       live.innerHTML = tp > 0 ? typeOut(LIVE, tp, true) : "&nbsp;";
       waveBars.forEach(

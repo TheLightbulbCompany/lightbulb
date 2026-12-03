@@ -7,7 +7,7 @@ import { Navbar } from "@/components/landing/Navbar";
 import "@/components/landing/spark.css";
 
 import { DownloadBlock, OsInvite, SOON } from "./OsInvite";
-import { SparkGet } from "./SparkDownload";
+import { ForPc, SparkGet } from "./SparkDownload";
 import { SparkPlayer } from "./SparkPlayer";
 
 export type SparkPrice = { priceText: string; trialDays: number } | null;
@@ -19,10 +19,13 @@ const pixel = Silkscreen({ weight: "400", subsets: ["latin"], variable: "--sp-pi
 const SYSTEM = "For Mac with Apple silicon (M1 or later) on macOS 14 or later, and for Windows 10 or 11.";
 const FRIEND = "Each friend who joins with your link adds a free day.";
 const H1_A = "Talk to your Mac.";
+const H1_A_PC = "Talk to your PC.";
 const H1_B = "Spark does the clicking.";
 const S2 = "One sentence instead of all the clicking.";
 const S2_DONE = "Three photos sent to Sam.";
 const S3 = "Hold fn, say it, and Spark does it.";
+// Windows' talk key (apps/windows ctx.ts talkKey).
+const S3_PC = "Hold Ctrl+Win, say it, and Spark does it.";
 const S4 = "It works in the apps you already use.";
 const S5 = "Spark thinks with a plan you already have.";
 const S5_SUB = "Runs on your own ChatGPT or Claude.";
@@ -30,8 +33,10 @@ const S6 = "Where your things go.";
 const S7 = "Questions.";
 const PRIV_VOICE = "Your voice goes to OpenAI so Spark can understand and answer you. We don't store the audio.";
 const PRIV_SEES = "What Spark sees and does on your Mac goes to your own ChatGPT or Claude account, not to us.";
+const PRIV_SEES_PC = "What Spark sees and does on your PC goes to your own ChatGPT or Claude account, not to us.";
 const PRIV_FILES = "Your files and history";
 const PRIV_STAY = "stay on your Mac.";
+const PRIV_STAY_PC = "stay on your PC.";
 const VOICE_ANSWER =
   "No. Your voice is processed by OpenAI to understand and answer you, and we do not store the audio. We keep a text transcript for 90 days to improve Spark.";
 const BY_HAND = [
@@ -42,6 +47,7 @@ const BY_HAND = [
   ["Attach and type a note", "1:05"],
   ["Send", "1:12"],
 ] as const;
+const HOW_1_PC = "Hold Ctrl+Win";
 const HOW = [
   ["Hold fn", "Bottom left of your keyboard."],
   ["Say it", "Talk the way you'd ask a friend."],
@@ -83,7 +89,7 @@ export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice 
         <canvas className="sky" id="sky1" aria-hidden="true" />
         <div className="s1in">
           <h1 className="line1">
-            <span>{H1_A}</span> <span className="dim">{H1_B}</span>
+            <span><ForPc mac={H1_A} pc={H1_A_PC} /></span> <span className="dim">{H1_B}</span>
           </h1>
           <div className="act" id="get">
             <Suspense fallback={<DownloadBlock ready={ready} source="os_hero" />}>
@@ -186,7 +192,7 @@ export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice 
       <section id="s3" className="pin" style={{ height: "240vh" }} aria-labelledby="sp-s3">
         <div className="stick">
           <h2 className="say" id="sp-s3">
-            {S3}
+            <ForPc mac={S3} pc={S3_PC} />
           </h2>
           <ol className="how">
             <li className="hw">
@@ -201,24 +207,43 @@ export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice 
                   <span className="key ghosted">
                     <span className="t">X</span>
                   </span>
-                  <span className="key fn" id="fnkey">
-                    <span className="t">fn</span>
-                    <svg className="g" viewBox="0 0 18 18">
-                      <circle cx="9" cy="9" r="7.5" />
-                      <ellipse cx="9" cy="9" rx="3.2" ry="7.5" />
-                      <path d="M1.5 9h15" />
-                    </svg>
-                  </span>
-                  <span className="key ghosted">
-                    <span className="w">control</span>
-                  </span>
-                  <span className="key ghosted">
-                    <span className="w">option</span>
-                  </span>
+                  {/* The lit key is #fnkey (SparkPlayer presses it); on a PC it reads Ctrl+Win, the Windows talk key. */}
+                  <ForPc
+                    mac={
+                      <>
+                        <span className="key fn" id="fnkey">
+                          <span className="t">fn</span>
+                          <svg className="g" viewBox="0 0 18 18">
+                            <circle cx="9" cy="9" r="7.5" />
+                            <ellipse cx="9" cy="9" rx="3.2" ry="7.5" />
+                            <path d="M1.5 9h15" />
+                          </svg>
+                        </span>
+                        <span className="key ghosted">
+                          <span className="w">control</span>
+                        </span>
+                        <span className="key ghosted">
+                          <span className="w">option</span>
+                        </span>
+                      </>
+                    }
+                    pc={
+                      <>
+                        <span className="key fn wide" id="fnkey">
+                          <span className="w">ctrl + win</span>
+                        </span>
+                        <span className="key ghosted">
+                          <span className="w">alt</span>
+                        </span>
+                      </>
+                    }
+                  />
                 </div>
               </div>
               <span className="n">1</span>
-              <h3>{HOW[0][0]}</h3>
+              <h3>
+                <ForPc mac={HOW[0][0]} pc={HOW_1_PC} />
+              </h3>
               <p>{HOW[0][1]}</p>
             </li>
             <li className="hw">
@@ -351,7 +376,7 @@ export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice 
               <li className="su" key={title}>
                 <i className="ok" />
                 <span className="n">{i + 1}</span>
-                <h3>{title}</h3>
+                <h3>{title === "Mac" ? <ForPc mac="Mac" pc="PC" /> : title}</h3>
                 <p>{line}</p>
                 <div className="ctl" aria-hidden="true">
                   {i === 0 && (
@@ -411,21 +436,25 @@ export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice 
             </li>
             <li>
               <PixelIcon kind={5} />
-              <span>{PRIV_SEES}</span>
+              <span>
+                <ForPc mac={PRIV_SEES} pc={PRIV_SEES_PC} />
+              </span>
             </li>
             <li>
               <PixelIcon kind={6} />
               <span>
                 {PRIV_FILES}{" "}
                 <b className="mk" id="stays">
-                  {PRIV_STAY}
+                  <ForPc mac={PRIV_STAY} pc={PRIV_STAY_PC} />
                 </b>
               </span>
             </li>
           </ul>
           <div className="dia" aria-hidden="true">
             <div className="mac">
-              <span className="tag">Your Mac</span>
+              <span className="tag">
+                <ForPc mac="Your Mac" pc="Your PC" />
+              </span>
               <div className="row">
                 <div className="dchip scr">
                   Files and history<small>stay here</small>
@@ -463,7 +492,7 @@ export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice 
             {S7}
           </h2>
           <p className="sub7">
-            Something else? Hold <kbd>fn</kbd> and ask Spark.
+            Something else? Hold <ForPc mac={<kbd>fn</kbd>} pc={<kbd>Ctrl+Win</kbd>} /> and ask Spark.
           </p>
           <div className="faq">
             {faq.map(([q, a]) => (

@@ -12,6 +12,7 @@ Included is spent before top-ups. A new month is noticed the next time the key i
 shrink by what was spent beyond the included amount, and the period restarts at the key's current usage. Every call
 compares the stored state and the key itself, so a failed PATCH or a missed webhook heals on the next call."""
 
+import asyncio
 import base64
 import json
 import logging
@@ -20,7 +21,7 @@ from decimal import Decimal
 
 import boto3
 import httpx
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from core.config import settings
 from core.dynamodb import get_table, run_in_thread
@@ -37,6 +38,7 @@ _TOPUP = "os_brain_topup_left"
 _STATE = (_PERIOD, _START, _INCLUDED, _TOPUP)
 # openrouter.ai/api/v1/models, openai/gpt-6.1-terra, 2026-12-03. Keep in step with SPARK_BRAIN_MODEL.
 CONTEXT_WINDOW = 1_050_000
+PEEK_TIMEOUT_S = 2  # the account read waits no longer than this for OpenRouter
 
 
 class BrainUnavailable(Exception):
@@ -132,8 +134,8 @@ async def _encrypt(user_id: str, key: str) -> str:
             Plaintext=key.encode(),
             EncryptionContext={"user_id": user_id},
         )
-    except ClientError as e:
-        logger.warning("brain key encrypt failed: %s", e.response["Error"]["Code"])
+    except (ClientError, BotoCoreError) as e:
+        logger.warning("brain key encrypt failed: %s", type(e).__name__)
         raise BrainUnavailable from e
     return base64.b64encode(out["CiphertextBlob"]).decode()
 
@@ -143,10 +145,18 @@ async def _decrypt(user_id: str, blob: str) -> str:
         out = await run_in_thread(
             _kms_client().decrypt, CiphertextBlob=base64.b64decode(blob), EncryptionContext={"user_id": user_id}
         )
-    except ClientError as e:
-        logger.warning("brain key decrypt failed: %s", e.response["Error"]["Code"])
+    except (ClientError, BotoCoreError) as e:
+        logger.warning("brain key decrypt failed: %s", type(e).__name__)
         raise BrainUnavailable from e
     return out["Plaintext"].decode()
+
+
+def _numbers(key: dict) -> tuple[float, float]:
+    """The key's (usage, limit) from OpenRouter's answer; anything else is BrainUnavailable, not a 500."""
+    try:
+        return float(key["usage"]), float(key.get("limit") or 0)
+    except (KeyError, TypeError, ValueError) as e:
+        raise BrainUnavailable from e
 
 
 async def _create(user_id: str, status: str, now: int) -> dict:
@@ -193,7 +203,7 @@ async def reconcile(user_id: str, row: dict, status: str, now: int) -> tuple[dic
     to OpenRouter. Returns the new state and the key's usage."""
     for _ in range(3):
         key = (await _call("GET", row["os_brain_key_hash"])).get("data") or {}
-        usage = float(key["usage"])
+        usage, key_limit = _numbers(key)
         old = _stored(row)
         new = settle(old, usage, period_of(now), allowance(status))
         if {k: new[k] for k in _STATE} != old:
@@ -222,7 +232,7 @@ async def reconcile(user_id: str, row: dict, status: str, now: int) -> tuple[dic
                 row = await _row(user_id)  # a top-up landed: settle again from the new row
                 continue
         patch = {}
-        if abs(new["limit"] - float(key.get("limit") or 0)) > 1e-6:
+        if abs(new["limit"] - key_limit) > 1e-6:
             patch["limit"] = round(new["limit"], 6)
         if bool(key.get("disabled")) != (status == "ended"):
             patch["disabled"] = status == "ended"
@@ -248,13 +258,14 @@ async def issue(user_id: str, row: dict, status: str, now: int) -> dict:
 
 
 async def peek(row: dict, status: str, now: int) -> dict | None:
-    """`{leftPct, renewsAt}` for the account read; None when the person has no key yet or OpenRouter cannot say.
-    Reads only: it creates nothing and writes nothing."""
+    """`{leftPct, renewsAt}` for the account read; None when the person has no key yet, or OpenRouter cannot say in
+    PEEK_TIMEOUT_S. Reads only: it creates nothing and writes nothing."""
     if not (configured() and row.get("os_brain_key_hash")):
         return None
     try:
-        usage = float(((await _call("GET", row["os_brain_key_hash"])).get("data") or {})["usage"])
-    except (BrainUnavailable, KeyError, TypeError, ValueError):
+        async with asyncio.timeout(PEEK_TIMEOUT_S):
+            usage, _ = _numbers((await _call("GET", row["os_brain_key_hash"])).get("data") or {})
+    except (BrainUnavailable, TimeoutError):
         return None
     return {
         "leftPct": left_pct(settle(_stored(row), usage, period_of(now), allowance(status)), usage),
@@ -272,23 +283,42 @@ async def disable(row: dict) -> None:
 
 
 async def delete(row: dict) -> None:
-    """Delete the key at OpenRouter (account deletion). Raises BrainUnavailable so the deletion is retried."""
-    if row.get("os_brain_key_hash"):
-        await _call("DELETE", row["os_brain_key_hash"])
+    """Delete the key at OpenRouter (account deletion). A failure raises BrainUnavailable so the deletion is retried;
+    with no management key there is nothing to call, so the deletion goes on (the key stays capped and, once
+    the trial or subscription ends, disabled)."""
+    if not row.get("os_brain_key_hash"):
+        return
+    if not configured():
+        logger.warning("brain key %s not deleted: OpenRouter is not configured", row["os_brain_key_hash"])
+        return
+    await _call("DELETE", row["os_brain_key_hash"])
 
 
-async def add_topup(user_id: str, packs: int) -> dict:
-    """Add paid packs to the person's top-up balance (one atomic ADD) and return their row."""
-    return (
-        await run_in_thread(
-            _users().update_item,
-            Key={"user_id": user_id},
-            UpdateExpression="ADD os_brain_topup_left :usd",
-            ConditionExpression="attribute_exists(os_trial_ends_at)",
-            ExpressionAttributeValues={":usd": _dec(packs * settings.SPARK_BRAIN_PACK_USD)},
-            ReturnValues="ALL_NEW",
-        )
-    )["Attributes"]
+async def add_topup(user_id: str, session_id: str, packs: int) -> dict | None:
+    """Add a paid Checkout session's packs to the person's top-up balance and return their row, or None when this
+    session was already credited or the person has no account. Once per session however often the event arrives:
+    the ADD is conditional on the session not being in `os_brain_topup_sessions`.
+    ponytail: the set grows by one id per purchase (a few a year); prune it if anyone ever buys thousands."""
+    try:
+        return (
+            await run_in_thread(
+                _users().update_item,
+                Key={"user_id": user_id},
+                UpdateExpression="ADD os_brain_topup_left :usd, os_brain_topup_sessions :sid",
+                ConditionExpression="attribute_exists(os_trial_ends_at) AND "
+                "(attribute_not_exists(os_brain_topup_sessions) OR NOT contains(os_brain_topup_sessions, :s))",
+                ExpressionAttributeValues={
+                    ":usd": _dec(packs * settings.SPARK_BRAIN_PACK_USD),
+                    ":sid": {session_id},
+                    ":s": session_id,
+                },
+                ReturnValues="ALL_NEW",
+            )
+        )["Attributes"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return None
 
 
 def catalog() -> dict:

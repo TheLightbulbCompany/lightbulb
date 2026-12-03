@@ -154,9 +154,13 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
 
 # Enforced for the server event families listed here. None keeps existing trusted properties as supplied.
 SERVER_EVENT_PROPERTIES: dict[str, dict[str, Callable[[object], bool] | None]] = {
-    "payment_succeeded": {"amount_usd": _nonnegative_amount, "interval": _enum("month")},
+    "payment_succeeded": {
+        "amount_usd": _nonnegative_amount,
+        "interval": _enum("month", "once"),
+        "kind": _enum("topup"),  # absent for the subscription; a brain-time pack is "topup"
+    },
     "payment_failed": {"amount_usd": _nonnegative_amount},
-    "refund_issued": {"amount_usd": _nonnegative_amount},
+    "refund_issued": {"amount_usd": _nonnegative_amount, "kind": _enum("topup")},
     "brain_topup_paid": {"packs": lambda v: type(v) is int and v > 0, "amount_usd": _nonnegative_amount},
     "voice_session_ended": {
         "seconds": None,

@@ -318,6 +318,7 @@ async def topup(user_id: str) -> str:
     session = await run_in_thread(
         stripe.checkout.Session.create,
         mode="payment",
+        payment_method_types=["card"],  # a delayed method would complete the session unpaid and never credit
         customer=await _customer(user_id, row),
         line_items=[
             {
@@ -351,16 +352,20 @@ async def topup_paid(event: dict) -> None:
         stripe.checkout.Session.retrieve, session["id"], expand=["line_items"], api_key=settings.STRIPE_SECRET_KEY
     )
     packs = sum(int(i["quantity"]) for i in full["line_items"]["data"])
-    try:
-        row = await brain_key.add_topup(user_id, packs)
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
-            raise
-        logger.warning("spark top-up for %s has no account to credit", user_id)
+    row = await brain_key.add_topup(user_id, session["id"], packs)
+    if row is None:
+        logger.info("spark top-up %s not credited: already credited, or no account for %s", session["id"], user_id)
         return
-    spark_events.server_event(
-        user_id, "brain_topup_paid", session["id"], {"packs": packs, "amount_usd": session["amount_total"] / 100}
-    )
+    amount = session["amount_total"] / 100
+    spark_events.server_event(user_id, "brain_topup_paid", session["id"], {"packs": packs, "amount_usd": amount})
+    if await spark_store.allowed(user_id):  # the revenue event, as record_payment sends it for an invoice
+        spark_events.server_event(
+            user_id,
+            "payment_succeeded",
+            session["id"],
+            {"amount_usd": amount, "interval": "once", "kind": "topup"},
+            occurred_at=event["created"],
+        )
     if row.get("os_brain_key_hash") and brain_key.configured():
         now = _now()
         try:
@@ -468,6 +473,22 @@ async def _charge_invoice(charge: dict) -> dict | None:
     return await run_in_thread(stripe.Invoice.retrieve, invoice, api_key=settings.STRIPE_SECRET_KEY)
 
 
+async def _topup_user(charge: dict) -> str | None:
+    """The person whose top-up Checkout session a charge paid, else None."""
+    intent = charge.get("payment_intent")
+    if not intent:
+        return None
+    found = await run_in_thread(
+        stripe.checkout.Session.list,
+        payment_intent=intent if isinstance(intent, str) else intent["id"],
+        limit=1,
+        api_key=settings.STRIPE_SECRET_KEY,
+    )
+    metadata = found["data"][0].get("metadata") or {} if found["data"] else {}
+    user_id = metadata.get("user_id")
+    return user_id if metadata.get("product") == "spark_topup" and isinstance(user_id, str) else None
+
+
 async def _record_refunds(event: dict) -> None:
     from core.services.webhook_dedup import WebhookDedupResult, record_event_or_skip
 
@@ -477,7 +498,7 @@ async def _record_refunds(event: dict) -> None:
     if isinstance(charge, str):
         charge = await run_in_thread(stripe.Charge.retrieve, charge, api_key=settings.STRIPE_SECRET_KEY)
     invoice = await _charge_invoice(charge)
-    user_id = await _invoice_user(invoice) if invoice else None
+    user_id = await _invoice_user(invoice) if invoice else await _topup_user(charge)
     if not user_id:
         return
 
@@ -505,7 +526,7 @@ async def _record_refunds(event: dict) -> None:
                 user_id,
                 "refund_issued",
                 refund["id"],
-                {"amount_usd": refund["amount"] / 100},
+                {"amount_usd": refund["amount"] / 100} | ({} if invoice else {"kind": "topup"}),
                 occurred_at=refund["created"],
             )
 

@@ -384,7 +384,27 @@ async def _read_stripe(now, key, spark_price):
         )
     )
 
-    if not invoice_owners:
+    # Brain-time packs (one-time Checkout payments) are revenue and refunds of them are refunds, like invoices.
+    topup_intents = {}
+    sessions = await stripe.checkout.Session.list_async(created={"gte": first}, status="complete", **options)
+    async for session in sessions.auto_paging_iter():
+        metadata = session["metadata"] or {}
+        if (
+            metadata.get("product") != "spark_topup"
+            or session["payment_status"] != "paid"
+            or not metadata.get("user_id")
+        ):
+            continue
+        uid = metadata["user_id"]
+        facts.invoices.append(
+            {
+                "user_id": uid,
+                "paid_at": session["created"],
+                "amount_usd": _usd(session["amount_total"], session["currency"]),
+            }
+        )
+        topup_intents[_id(session["payment_intent"])] = uid  # a paid payment-mode session always has one
+    if not (invoice_owners or topup_intents):
         return facts
     refunds = await stripe.Refund.list_async(created={"gte": first}, expand=["data.charge"], **options)
     charge_invoices = {}
@@ -394,6 +414,15 @@ async def _read_stripe(now, key, spark_price):
             continue
         charge = refund["charge"]
         charge_id = _id(charge)
+        if (topup_uid := topup_intents.get(_id(refund.get("payment_intent")))) is not None:
+            facts.refunds.append(
+                {
+                    "user_id": topup_uid,
+                    "at": refund["created"],
+                    "amount_usd": _usd(refund["amount"], refund["currency"]),
+                }
+            )
+            continue
         if charge_id not in charge_invoices:
             if isinstance(charge, str):
                 charge = await stripe.Charge.retrieve_async(charge, api_key=key)

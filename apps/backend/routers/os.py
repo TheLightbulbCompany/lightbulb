@@ -621,6 +621,9 @@ async def create_voice_session(
     return opened
 
 
+_BRAIN_PER_USER = RateBucket(30)  # a person asks for the key at a start and after an out-of-credit turn
+
+
 @router.post("/brain-key", response_model=BrainKeyResponse, operation_id="os_brain_key")
 async def get_brain_key(auth: AuthContext = Depends(get_human_session)) -> BrainKeyResponse:
     """Spark's included brain: the person's OpenRouter key (made on first use), the model and its Codex catalog
@@ -628,6 +631,8 @@ async def get_brain_key(auth: AuthContext = Depends(get_human_session)) -> Brain
     nothing, not the trial either. 402 `trial_ended` (and the key is turned off), 503 `brain_unavailable`."""
     if not brain_key.configured():
         raise HTTPException(status_code=503, detail="brain_unavailable")
+    if not _BRAIN_PER_USER.allow(auth.user_id):
+        raise HTTPException(status_code=429, detail="rate_limited")
     at = _now()
     row = await _account(auth, at)
     status = os_billing.status(row, at)

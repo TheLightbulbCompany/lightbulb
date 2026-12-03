@@ -6,9 +6,9 @@ import { useEffect, useState } from "react";
 
 import { Logo } from "@/components/Logo";
 import { hydrateFromStorage, strike, useLampTheme } from "@/components/landing/HeroLamp/lampStore";
-import { trackSparkDownload, useOnPhone } from "@/app/os/SparkDownload";
+import { MAC_HREF, WIN_HREF, trackSparkDownload, useOnPhone, useOnWindows } from "@/app/os/SparkDownload";
 
-// Pages that render Spark's page, and so carry its "open this on your Mac" line (#get).
+// Pages that render Spark's page, and so carry its "open this on your computer" line (#get).
 const onSparkPage = (pathname: string) => pathname === "/" || pathname === "/os";
 
 export function Navbar() {
@@ -16,13 +16,15 @@ export function Navbar() {
   const pathname = usePathname() ?? "/";
   const theme = useLampTheme();
   const onPhone = useOnPhone();
-  // A phone cannot install Spark: the button goes to the page's "open this on your Mac" line instead.
-  const ctaHref = onPhone ? (onSparkPage(pathname) ? "#get" : "/os#get") : "/download/spark";
+  const onWindows = useOnWindows();
+  // A phone cannot install Spark: the button goes to the page's "open this on your computer" line instead.
+  const ctaHref = onPhone ? (onSparkPage(pathname) ? "#get" : "/os#get") : onWindows ? WIN_HREF : MAC_HREF;
   const onCta = () => {
     // The button can land on the page already open, so the phone menu must close itself.
     setMobileOpen(false);
-    if (!onPhone) trackSparkDownload("nav");
+    if (!onPhone) trackSparkDownload("nav", onWindows ? "windows" : "mac");
   };
+  const ctaLabel = onWindows ? "Download for Windows" : "Download for Mac";
   // The Spark download is a redirect to a file, so a plain link (no prefetch).
   const ctaLink = (className: string, children: React.ReactNode) => (
     <a href={ctaHref} className={className} onClick={onCta}>
@@ -62,7 +64,7 @@ export function Navbar() {
         >
           Spark
         </Link>
-        {ctaLink("nav-mobile-login", "Download for Mac")}
+        {ctaLink("nav-mobile-login", ctaLabel)}
       </div>
       <div className="nav-right">
         <button
@@ -88,7 +90,7 @@ export function Navbar() {
         {ctaLink(
           "btn-primary",
           <>
-            <span className="nav-cta-long">Download for Mac</span>
+            <span className="nav-cta-long">{ctaLabel}</span>
             <span className="nav-cta-short">Download</span>
           </>,
         )}

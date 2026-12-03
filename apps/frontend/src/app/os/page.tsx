@@ -14,10 +14,10 @@ import { OsLanding, type SparkPrice } from "./OsLanding";
 const landing = () => process.env.SPARK_SHORT_PAGE !== "1";
 
 export const metadata = pageMetadata({
-  title: "Spark, a Voice App for the Mac | Lightbulb",
+  title: "Spark, a Voice App for Mac and Windows | Lightbulb",
   description: landing()
-    ? "Meet Spark, a one-click voice interface for your Mac. Hold fn, say what you want done, and Spark does it on your Mac."
-    : "Meet Spark, a one-click voice interface for your Mac. Download it for Mac with Apple silicon.",
+    ? "Meet Spark, a one-click voice interface for your Mac or PC. Say what you want done, and Spark does it on your computer."
+    : "Meet Spark, a one-click voice interface for your Mac or PC. Download it for Mac with Apple silicon or Windows 10 and 11.",
   path: "/os",
 });
 
@@ -55,7 +55,7 @@ function ShortPage({ ready, price }: { ready: boolean; price: SparkPrice }) {
           </Link>
         </p>
         <p className="mt-6 text-sm text-[var(--lb-ink-soft)]">
-          For Mac with Apple silicon (M1 or later). Requires macOS 14 or later.
+          For Mac with Apple silicon (M1 or later) on macOS 14 or later, and for Windows 10 or 11.
         </p>
       </section>
       <Footer />

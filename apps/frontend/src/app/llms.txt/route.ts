@@ -28,7 +28,7 @@ export function GET() {
     "",
     "## Pages",
     "",
-    line("Spark", "/os", "A voice app for the Mac; download."),
+    line("Spark", "/os", "A voice app for Mac and Windows; download."),
     "",
     "## Developer network (a separate, free tool)",
     "",

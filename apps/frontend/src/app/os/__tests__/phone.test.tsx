@@ -65,7 +65,7 @@ describe("/os on a phone", () => {
     expect(screen.getAllByText(ON_PHONE)).toHaveLength(2);
     const mail = screen.getAllByRole("link", { name: "Email me the link" })[0];
     expect(mail.getAttribute("href")).toBe(
-      `mailto:?subject=Spark%20for%20Mac&body=${encodeURIComponent(`${window.location.origin}/os`)}`,
+      `mailto:?subject=Spark&body=${encodeURIComponent(`${window.location.origin}/os`)}`,
     );
     fireEvent.click(screen.getAllByRole("button", { name: "Copy link" })[0]);
     await waitFor(() => expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument());
@@ -90,6 +90,18 @@ describe("/os on a phone", () => {
     render(await OsPage());
     await waitFor(() => expect(screen.getAllByText(ON_PHONE)).toHaveLength(2));
     expect(screen.queryByRole("link", { name: "Download for Mac" })).toBeNull();
+  });
+
+  it("a Windows PC gets the Windows installer, the warning, ARM and Mac links", async () => {
+    ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142.0 Safari/537.36");
+    render(await OsPage());
+    const win = screen.getAllByRole("link", { name: "Download for Windows" });
+    expect(win.map((a) => a.getAttribute("href"))).toEqual(["/download/spark-windows", "/download/spark-windows"]);
+    expect(screen.getAllByText(/click More info, then Run anyway/)).toHaveLength(2);
+    expect(screen.getAllByRole("link", { name: "Download for ARM" })[0]).toHaveAttribute("href", "/download/spark-windows-arm64");
+    expect(screen.getAllByRole("link", { name: "download for Mac" })[0]).toHaveAttribute("href", "/download/spark");
+    fireEvent.click(win[0]);
+    expect(capture).toHaveBeenCalledWith("spark_download_clicked", { source: "os_hero", platform: "windows" });
   });
 
   it("a Mac still gets the downloads", async () => {

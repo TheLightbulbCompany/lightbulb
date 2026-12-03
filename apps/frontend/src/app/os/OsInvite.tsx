@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { useApi } from "@/lib/api";
 
-import { CHANNEL, CODE, SparkGet, useOnPhone } from "./SparkDownload";
+import { CHANNEL, CODE, MAC_HREF, SparkGet, WIN_HREF, useOnPhone, useOnWindows } from "./SparkDownload";
 
 export const SOON = "Download coming soon.";
 
@@ -38,6 +38,7 @@ function Invite({ code, channel, ready, download }: { code: string; channel: str
   const { isLoaded, isSignedIn } = useAuth();
   const api = useApi();
   const onPhone = useOnPhone();
+  const onWindows = useOnWindows();
   const [recorded, setRecorded] = useState(false);
   const sent = useRef(false);
   const here = `/os?${new URLSearchParams({ ...(code && { ref: code }), ...(channel && { c: channel }) })}`;
@@ -73,7 +74,7 @@ function Invite({ code, channel, ready, download }: { code: string; channel: str
         />
         {onPhone ? null : ready ? (
           <a
-            href="/download/spark"
+            href={onWindows ? WIN_HREF : MAC_HREF}
             className="mt-6 inline-block text-sm text-[var(--lb-ink-soft)] underline underline-offset-[3px]"
           >
             Skip, just download

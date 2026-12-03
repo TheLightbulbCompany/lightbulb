@@ -16,7 +16,7 @@ const body = Bricolage_Grotesque({ subsets: ["latin"], variable: "--sp-font", di
 const pixel = Silkscreen({ weight: "400", subsets: ["latin"], variable: "--sp-pixel", display: "swap" });
 
 // Every sentence on the page. Facts (price, trial, Mac, privacy) follow .agents/product-marketing.md ("Spark").
-const SYSTEM = "For Mac with Apple silicon (M1 or later). Requires macOS 14 or later.";
+const SYSTEM = "For Mac with Apple silicon (M1 or later) on macOS 14 or later, and for Windows 10 or 11.";
 const FRIEND = "Each friend who joins with your link adds a free day.";
 const H1_A = "Talk to your Mac.";
 const H1_B = "Spark does the clicking.";
@@ -67,7 +67,7 @@ const SETUP = [
 export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice }) {
   const faq: [string, string][] = [
     ["Is Spark free?", price ? `Free to start. Then it's ${price.priceText}.` : "See the price when you download."],
-    ["What Mac do I need?", "A Mac with Apple silicon (M1 or later), on macOS 14 or later."],
+    ["What computer do I need?", "A Mac with Apple silicon (M1 or later) on macOS 14 or later, or a PC with Windows 10 or 11."],
     ["Do I need ChatGPT or Claude?", "Yes, your own account. Free ChatGPT works. Claude needs Pro or higher."],
     ["Can Spark do things without asking?", "It acts on your screen when you ask. Say stop any time and it stops."],
     ["Is my voice stored?", VOICE_ANSWER],
@@ -491,8 +491,8 @@ export function OsLanding({ ready, price }: { ready: boolean; price: SparkPrice 
                   {FRIEND}
                 </p>
                 <p>
-                  {price && "Renews monthly until you cancel. "}For Mac with Apple silicon (M1 or later), macOS 14 or
-                  later.
+                  {price && "Renews monthly until you cancel. "}
+                  {SYSTEM}
                 </p>
               </div>
             </div>

@@ -30,7 +30,16 @@ describe("Navbar", () => {
     const top = [...document.querySelectorAll(".nav-links > a")].map((a) => a.getAttribute("href"));
     expect(top).toEqual(["/os", "/download/spark"]);
     fireEvent.click(button());
-    expect(capture).toHaveBeenCalledWith("spark_download_clicked", { source: "nav" });
+    expect(capture).toHaveBeenCalledWith("spark_download_clicked", { source: "nav", platform: "mac" });
+  });
+
+  it("on a Windows PC the button downloads the Windows installer", () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0 Safari/537.36");
+    render(<Navbar />);
+    expect(button()).toHaveAttribute("href", "/download/spark-windows");
+    expect(button().textContent).toContain("Download for Windows");
+    fireEvent.click(button());
+    expect(capture).toHaveBeenCalledWith("spark_download_clicked", { source: "nav", platform: "windows" });
   });
 
   it("on a phone the button goes to the page's Mac line and starts no download", () => {

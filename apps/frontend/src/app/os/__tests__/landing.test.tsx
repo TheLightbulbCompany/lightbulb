@@ -71,7 +71,7 @@ describe("/os landing page (dev only)", () => {
     ]);
     expect(container.querySelectorAll("details")).toHaveLength(6);
     expect(container.textContent).toContain("Each friend who joins with your link adds a free day.");
-    expect(container.textContent).toContain("For Mac with Apple silicon (M1 or later). Requires macOS 14 or later.");
+    expect(container.textContent).toContain("For Mac with Apple silicon (M1 or later) on macOS 14 or later, and for Windows 10 or 11.");
   });
 
   it("the privacy lines stay as they are true today", async () => {
@@ -119,8 +119,8 @@ describe("/os landing page (dev only)", () => {
     expect(links.map((a) => a.getAttribute("href"))).toEqual(["/download/spark", "/download/spark"]);
     links.forEach((a) => fireEvent.click(a));
     expect(capture.mock.calls).toEqual([
-      ["spark_download_clicked", { source: "os_hero" }],
-      ["spark_download_clicked", { source: "os_closing" }],
+      ["spark_download_clicked", { source: "os_hero", platform: "mac" }],
+      ["spark_download_clicked", { source: "os_closing", platform: "mac" }],
     ]);
   });
 

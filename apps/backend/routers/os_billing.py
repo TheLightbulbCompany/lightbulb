@@ -1,4 +1,4 @@
-"""Spark's two billing links. They take no Clerk session: they are opened in the person's browser and carry
+"""Spark's three billing links. They take no Clerk session: they are opened in the person's browser and carry
 their own short-lived token (core.services.os_billing), and answer 303 to Stripe or to the billing page."""
 
 import logging
@@ -32,3 +32,8 @@ async def open_checkout(t: str = "") -> RedirectResponse:
 @router.get("/portal", include_in_schema=False)
 async def open_portal(t: str = "") -> RedirectResponse:
     return await _open(os_billing.PORTAL, t, os_billing.portal)
+
+
+@router.get("/topup", include_in_schema=False)
+async def open_topup(t: str = "") -> RedirectResponse:
+    return await _open(os_billing.TOPUP, t, os_billing.topup)

@@ -30,6 +30,7 @@ export interface SecretNames {
   openaiApiKey: string;
   /** Vercel AI Gateway key: autocomplete's fact check (core/services/autocomplete.py `judge`). */
   aiGatewayKey: string;
+  openrouterManagementKey: string;
   /** HMAC key for Spark's signed checkout/portal links (core/services/service_token.py). */
   paperclipServiceTokenKey: string;
   /** Apple push key (JSON) for Spark's sealed phone alerts (core/services/apns.py). */
@@ -279,6 +280,8 @@ export class ServiceStack extends cdk.Stack {
       PUBLIC_API_BASE:
         env === "prod" ? `https://api.${rootDomain}` : `https://api-${env}.${rootDomain}`,
       DYNAMODB_TABLE_PREFIX: tablePrefix(env),
+      // The stage CMK: the backend encrypts each person's Spark brain key with it (core/services/brain_key.py).
+      KMS_KEY_ARN: props.kmsKeyArn,
       // The iPhone app's bundle id: the apns-topic of Spark's phone alerts.
       APNS_TOPIC: "co.isol8.mobile",
       // Spark's relay (apps/relay): the Worker spark-relay-<env> under the account's workers.dev subdomain. Empty for prod
@@ -327,6 +330,7 @@ export class ServiceStack extends cdk.Stack {
       secret("POSTHOG_PROJECT_API_KEY", "ImportPosthogProjectApiKey", props.secretNames.posthogProjectApiKey),
       secret("PAPERCLIP_SERVICE_TOKEN_KEY", "ImportPaperclipServiceTokenKey", props.secretNames.paperclipServiceTokenKey),
       secret("OPENAI_API_KEY", "ImportOpenaiApiKey", props.secretNames.openaiApiKey),
+      secret("OPENROUTER_MANAGEMENT_KEY", "ImportOpenrouterManagementKey", props.secretNames.openrouterManagementKey),
       secret("AI_GATEWAY_API_KEY", "ImportAiGatewayKey", props.secretNames.aiGatewayKey),
       secret("APNS_KEY", "ImportApnsKey", props.secretNames.apnsKey),
       secret("RELAY_SECRET", "ImportRelaySecret", props.secretNames.relaySecret),

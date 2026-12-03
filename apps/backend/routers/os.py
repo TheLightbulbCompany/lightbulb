@@ -27,7 +27,7 @@ from core.config import settings
 from core.dynamodb import get_table, is_cancelled, run_in_thread, transact, utc_now_iso
 from core.observability import product_analytics, spark_events, spark_store, spark_traces
 from core.observability.metrics import put_metric
-from core.services import os_billing, posthog_admin
+from core.services import brain_key, os_billing, posthog_admin
 from core.services.os_billing import DAY_S, TRIAL_S
 from core.services.rate_bucket import RateBucket
 from core.voice import os_voice
@@ -48,6 +48,18 @@ def _table():
     return get_table("users")
 
 
+class BrainTime(BaseModel):
+    leftPct: int
+    renewsAt: str
+    topupUrl: str | None = None
+
+
+class BrainKeyResponse(BrainTime):
+    key: str
+    model: str
+    catalog: dict
+
+
 class AccountResponse(BaseModel):
     accountId: str
     email: str
@@ -65,6 +77,7 @@ class AccountResponse(BaseModel):
     nextChargeAt: int | None = None
     trialVoiceLeftS: int | None = None  # the trial's talking time left; only while `status` is "trial"
     team: bool = False  # SPARK_INTERNAL_USER_IDS or a platform admin (settings.spark_internal_user_ids)
+    brain: BrainTime | None = None  # Spark's brain time left; None until the person has asked for a key
 
 
 class ConfigResponse(BaseModel):
@@ -211,7 +224,9 @@ async def get_account(auth: AuthContext = Depends(get_human_session)) -> Account
     ends, referrals = int(row["os_trial_ends_at"]), int(row.get("os_referrals", 0))
     checkout_url, portal_url = os_billing.links(row, auth.user_id, now)
     status = os_billing.status(row, now)
+    left = await brain_key.peek(row, status, now)
     return AccountResponse(
+        brain=BrainTime(**left, topupUrl=os_billing.topup_link(auth.user_id, now)) if left else None,
         accountId=auth.user_id,
         email=row.get("email") or "",
         name="",  # the backend stores no name for a person
@@ -552,7 +567,7 @@ def _client(client: Any) -> dict:
     and known keys with a bad value are dropped."""
     client = client if isinstance(client, dict) else {}
     out = {k: str(client[k])[:64] for k in ("appVersion", "protocol") if k in client}
-    if client.get("brain") in ("chatgpt", "claude"):
+    if client.get("brain") in ("chatgpt", "claude", "spark"):
         out["brain"] = client["brain"]
     if type(client.get("fullAccess")) is bool:
         out["fullAccess"] = client["fullAccess"]
@@ -604,6 +619,27 @@ async def create_voice_session(
     if isinstance(opened, dict):  # the first conversation starts the trial only once its session has opened
         await _start_trial(auth.user_id, row, at)
     return opened
+
+
+@router.post("/brain-key", response_model=BrainKeyResponse, operation_id="os_brain_key")
+async def get_brain_key(auth: AuthContext = Depends(get_human_session)) -> BrainKeyResponse:
+    """Spark's included brain: the person's OpenRouter key (made on first use), the model and its Codex catalog
+    entry, the brain time left and a link to buy more. The key is returned only here, to its owner. It starts
+    nothing, not the trial either. 402 `trial_ended` (and the key is turned off), 503 `brain_unavailable`."""
+    if not brain_key.configured():
+        raise HTTPException(status_code=503, detail="brain_unavailable")
+    at = _now()
+    row = await _account(auth, at)
+    status = os_billing.status(row, at)
+    if status == "ended":
+        os_billing.trial_ended_event(row, at)
+        await brain_key.disable(row)
+        raise HTTPException(status_code=402, detail="trial_ended")
+    try:
+        issued = await brain_key.issue(auth.user_id, row, status, at)
+    except brain_key.BrainUnavailable:
+        raise HTTPException(status_code=503, detail="brain_unavailable") from None
+    return BrainKeyResponse(**issued, topupUrl=os_billing.topup_link(auth.user_id, at))
 
 
 @router.get("/voice-session/{session_id}", response_model=VoiceSessionStatus, operation_id="os_voice_session_status")

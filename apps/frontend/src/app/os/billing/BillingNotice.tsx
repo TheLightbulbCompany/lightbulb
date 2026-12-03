@@ -10,6 +10,7 @@ const LINES: Record<string, string> = {
   cancelled: "No changes made. You can go back to Spark.",
   already: "You're already subscribed. You can go back to Spark.",
   portal: "You can go back to Spark.",
+  toppedup: "Brain time added. You can go back to Spark.",
 };
 const EXPIRED = "This link has expired. Open Spark and try again.";
 

@@ -20,11 +20,12 @@ from core.config import settings
 from core.dynamodb import get_table, run_in_thread
 from core.observability import spark_events, spark_store
 from core.observability.metrics import put_metric
+from core.services import brain_key
 from core.services.service_token import _signing_key
 
 logger = logging.getLogger(__name__)
 
-CHECKOUT, PORTAL = "spark_checkout", "spark_portal"
+CHECKOUT, PORTAL, TOPUP = "spark_checkout", "spark_portal", "spark_topup"
 TOKEN_TTL_S = 15 * 60
 LIVE = ("active", "trialing")
 DAY_S = 86400
@@ -134,6 +135,10 @@ def _link(kind: str, user_id: str, now: int) -> str | None:
         return None
     token = pyjwt.encode({"sub": user_id, "kind": kind, "exp": now + TOKEN_TTL_S}, key, algorithm="HS256")
     return f"{settings.PUBLIC_API_BASE.rstrip('/')}/api/v1/os/{kind.removeprefix('spark_')}?t={token}"
+
+
+def topup_link(user_id: str, now: int) -> str | None:
+    return _link(TOPUP, user_id, now)
 
 
 def links(row: dict, user_id: str, now: int) -> tuple[str | None, str | None]:
@@ -302,6 +307,69 @@ async def portal(user_id: str) -> str:
     return session["url"]
 
 
+async def topup(user_id: str) -> str:
+    """Where the top-up link sends the browser: a one-time Checkout Session for packs of brain time. Only an active
+    subscriber (or the team) may buy; anyone else is sent to the subscription checkout."""
+    row = await _row(user_id)
+    if not row.get("os_trial_ends_at"):
+        return page("expired")
+    if status(row, _now()) != "active":
+        return await checkout(user_id)
+    session = await run_in_thread(
+        stripe.checkout.Session.create,
+        mode="payment",
+        customer=await _customer(user_id, row),
+        line_items=[
+            {
+                "price_data": {
+                    "currency": "usd",
+                    "unit_amount": settings.SPARK_BRAIN_PACK_PRICE_CENTS,
+                    "product_data": {"name": "Spark brain time"},
+                },
+                "quantity": 1,
+                "adjustable_quantity": {"enabled": True, "minimum": 1, "maximum": 5},
+            }
+        ],
+        metadata={"product": "spark_topup", "user_id": user_id},
+        client_reference_id=user_id,
+        success_url=page("toppedup"),
+        cancel_url=page("cancelled"),
+        api_key=settings.STRIPE_SECRET_KEY,
+    )
+    return session["url"]
+
+
+async def topup_paid(event: dict) -> None:
+    """A paid top-up Checkout Session: add its packs to the person's brain time (one atomic ADD; the webhook's
+    dedup makes it once), then move their key's limit up. The limit move is best effort, because redelivering the
+    event would add the packs again: the person's next brain-key call repeats it."""
+    session = event["data"]["object"]
+    user_id = (session.get("metadata") or {}).get("user_id")
+    if session.get("payment_status") != "paid" or not (isinstance(user_id, str) and user_id.startswith("user_")):
+        return
+    full = await run_in_thread(
+        stripe.checkout.Session.retrieve, session["id"], expand=["line_items"], api_key=settings.STRIPE_SECRET_KEY
+    )
+    packs = sum(int(i["quantity"]) for i in full["line_items"]["data"])
+    try:
+        row = await brain_key.add_topup(user_id, packs)
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        logger.warning("spark top-up for %s has no account to credit", user_id)
+        return
+    spark_events.server_event(
+        user_id, "brain_topup_paid", session["id"], {"packs": packs, "amount_usd": session["amount_total"] / 100}
+    )
+    if row.get("os_brain_key_hash") and brain_key.configured():
+        now = _now()
+        try:
+            await brain_key.reconcile(user_id, row, status(row, now), now)
+        except Exception:  # noqa: BLE001
+            put_metric("os_billing.brain_limit_failed")
+            logger.warning("spark brain limit not moved for %s", user_id, exc_info=True)
+
+
 def _next_charge(sub) -> int | None:
     """When the subscription next charges: its trial end while trialing, else its period end, which this API
     version (2026-02-25.clover, stripe 14) carries on the subscription item. None when nothing is due."""
@@ -366,6 +434,8 @@ def stripe_handler(event: dict):
     event_type = event["type"]
     if event_type.startswith("customer.subscription.") and (obj.get("metadata") or {}).get("product") == "spark":
         return sync_subscription
+    if event_type == "checkout.session.completed" and (obj.get("metadata") or {}).get("product") == "spark_topup":
+        return topup_paid
     if event_type in ("invoice.paid", "invoice.payment_failed") and any(_invoice_identity(obj)):
         return record_payment
     if event_type == "charge.refunded" and (obj.get("invoice") or obj.get("payment_intent")):
@@ -519,9 +589,23 @@ async def sync_subscription(event: dict, _billing_service=None) -> None:
             logger.info("spark subscription %s not written for %s", current["id"], user_id)
     else:
         _subscription_events(user_id, written.get("Attributes") or {}, current)
+        await _sync_brain(user_id, written.get("Attributes") or {})
         if current["status"] == "trialing":
             await extend_trial(user_id)  # never raises
     return None
+
+
+async def _sync_brain(user_id: str, old_row: dict) -> None:
+    """Follow the person's status with their brain key: subscribed raises it to the monthly amount and turns it on, a
+    status that is `ended` turns it off (top-ups stay). Best effort, since every call for the key brings it up to date."""
+    if not (old_row.get("os_brain_key_hash") and brain_key.configured()):
+        return
+    try:
+        row, now = await _row(user_id), _now()
+        await brain_key.reconcile(user_id, row, status(row, now), now)
+    except Exception:  # noqa: BLE001
+        put_metric("os_billing.brain_sync_failed")
+        logger.warning("spark brain key not synced for %s", user_id, exc_info=True)
 
 
 _STATUSES = (
@@ -630,4 +714,5 @@ async def cancel_for_deleted_user(user_id: str) -> None:
             )
         except stripe.InvalidRequestError:  # already canceled (a redelivery after the cancel went through)
             logger.info("spark subscription %s already gone for %s", row["os_subscription_id"], user_id)
+    await brain_key.delete(row)  # raises BrainUnavailable on a failure, so the deletion is retried
     await os_voice.forget(user_id, row.get(os_voice.ACTIVE))

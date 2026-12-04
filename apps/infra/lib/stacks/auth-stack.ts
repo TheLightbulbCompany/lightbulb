@@ -108,16 +108,5 @@ export class AuthStack extends cdk.Stack {
       { passwordLength: 64, excludePunctuation: true },
       "Symmetric secret for signing/verifying OpenClaw service-token JWTs (used by paperclip_provisioning + Lambda Authorizer)",
     );
-
-    // ponytail: one-deploy pin. Spark does not use this secret, but the retired
-    // lightbulb-prod-ses-inbound stack (not in app.ts, still deployed) imports its
-    // export. Delete it and these lines once that stack is handled.
-    const sesIngestSecret = createSecret(
-      "SesIngestSecret",
-      "ses_ingest_secret",
-      { passwordLength: 64, excludePunctuation: true },
-      "Shared secret the SES-ingest Lambda attaches so /webhooks/ses-inbound can distinguish it from a forged caller.",
-    );
-    this.exportValue(sesIngestSecret.secretArn);
   }
 }

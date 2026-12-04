@@ -641,7 +641,7 @@ async def get_brain_key(auth: AuthContext = Depends(get_human_session)) -> Brain
         await brain_key.disable(row)
         raise HTTPException(status_code=402, detail="trial_ended")
     try:
-        issued = await brain_key.issue(auth.user_id, row, status, at)
+        issued = await brain_key.issue(auth.user_id, row, lambda r: os_billing.status(r, at), at)
     except brain_key.BrainUnavailable:
         raise HTTPException(status_code=503, detail="brain_unavailable") from None
     return BrainKeyResponse(**issued, topupUrl=os_billing.topup_link(auth.user_id, at))

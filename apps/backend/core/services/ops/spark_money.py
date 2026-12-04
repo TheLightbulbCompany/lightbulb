@@ -386,7 +386,11 @@ async def _read_stripe(now, key, spark_price):
 
     # Brain-time packs (one-time Checkout payments) are revenue and refunds of them are refunds, like invoices.
     topup_intents = {}
-    sessions = await stripe.checkout.Session.list_async(created={"gte": first}, status="complete", **options)
+    # No created filter, as with invoices: a refund in the window can belong to an older pack.
+    # ponytail: lists every completed Checkout Session; add a created floor if that ever gets slow.
+    sessions = await stripe.checkout.Session.list_async(
+        status="complete", expand=["data.payment_intent.latest_charge"], **options
+    )
     async for session in sessions.auto_paging_iter():
         metadata = session["metadata"] or {}
         if (
@@ -395,15 +399,14 @@ async def _read_stripe(now, key, spark_price):
             or not metadata.get("user_id")
         ):
             continue
-        uid = metadata["user_id"]
-        facts.invoices.append(
-            {
-                "user_id": uid,
-                "paid_at": session["created"],
-                "amount_usd": _usd(session["amount_total"], session["currency"]),
-            }
-        )
-        topup_intents[_id(session["payment_intent"])] = uid  # a paid payment-mode session always has one
+        uid, intent = metadata["user_id"], session["payment_intent"]  # a paid payment-mode session always has one
+        topup_intents[_id(intent)] = uid
+        charge = None if isinstance(intent, str) else intent.get("latest_charge")
+        paid_at = charge["created"] if isinstance(charge, dict) else session["created"]  # when it was paid, not opened
+        if paid_at >= first:
+            facts.invoices.append(
+                {"user_id": uid, "paid_at": paid_at, "amount_usd": _usd(session["amount_total"], session["currency"])}
+            )
     if not (invoice_owners or topup_intents):
         return facts
     refunds = await stripe.Refund.list_async(created={"gte": first}, expand=["data.charge"], **options)

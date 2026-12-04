@@ -104,6 +104,7 @@ export class LightbulbStage extends cdk.Stage {
         stripeWebhookSecret: `lightbulb/${env}/stripe_webhook_secret`,
         posthogProjectApiKey: `lightbulb/${env}/posthog_project_api_key`,
         openaiApiKey: `lightbulb/${env}/openai_api_key`,
+        // Made by hand (an existing secret would fail a CDK create); see the OpenRouter note in auth-stack.ts.
         openrouterManagementKey: `lightbulb/${env}/openrouter_management_key`,
         aiGatewayKey: `lightbulb/${env}/ai_gateway_key`,
         apnsKey: `lightbulb/${env}/apns_key`,

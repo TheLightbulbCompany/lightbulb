@@ -12,7 +12,6 @@ export interface AuthSecrets {
   posthogProjectApiKey: secretsmanager.ISecret;
   openaiApiKey: secretsmanager.ISecret;
   aiGatewayKey: secretsmanager.ISecret;
-  openrouterManagementKey: secretsmanager.ISecret;
   apnsKey: secretsmanager.ISecret;
   relaySecret: secretsmanager.ISecret;
 }
@@ -90,9 +89,6 @@ export class AuthStack extends cdk.Stack {
       posthogProjectApiKey: createSecret("PosthogProjectApiKey", "posthog_project_api_key"),
       // The CDK-generated placeholder is intentionally not a valid key: voice stays off until the owner sets a real sk- key.
       openaiApiKey: createSecret("OpenaiApiKey", "openai_api_key"),
-      // OpenRouter management key (workspace-scoped, 1-year expiry) for Spark's included brain: one capped key per person.
-      // The CDK-generated placeholder does not start with sk-or-, so the brain answers 503 until the owner stores the real key.
-      openrouterManagementKey: createSecret("OpenrouterManagementKey", "openrouter_management_key"),
       // Vercel AI Gateway key for autocomplete's fact check (Jev). The CDK-generated placeholder is not a vck_ key, so
       // the check stays off (a flagged suggestion is dropped, as before) until the owner stores the real key.
       aiGatewayKey: createSecret("AiGatewayKey", "ai_gateway_key"),

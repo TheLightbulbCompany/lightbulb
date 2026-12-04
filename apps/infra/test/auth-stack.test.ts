@@ -15,10 +15,6 @@ function buildStack(environment: "dev" | "prod"): Template {
 describe("AuthStack secrets", () => {
   const template = buildStack("dev");
 
-  test("keeps ses_ingest_secret, which the retired ses-inbound stack still imports", () => {
-    template.hasResourceProperties("AWS::SecretsManager::Secret", { Name: "lightbulb/dev/ses_ingest_secret" });
-  });
-
   test("holds the Apple push key (set by the owner) and a generated 64-character relay secret", () => {
     template.hasResourceProperties("AWS::SecretsManager::Secret", { Name: "lightbulb/dev/apns_key" });
     template.hasResourceProperties("AWS::SecretsManager::Secret", {

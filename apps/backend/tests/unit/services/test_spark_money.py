@@ -140,16 +140,37 @@ async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch,
         stripe.Refund, "list_async", AsyncMock(return_value=page(refund, refund | {"status": "failed"}))
     )
     monkeypatch.setattr(stripe.InvoicePayment, "list_async", AsyncMock(return_value=page({"invoice": "in_spark"})))
+    pack = {
+        "metadata": {"product": "spark_topup", "user_id": "user_a"},
+        "payment_status": "paid",
+        "amount_total": 2000,
+        "currency": "usd",
+        "created": _at("2026-11-29"),
+        "payment_intent": "pi_pack",
+    }
+    unpaid_pack = pack | {"payment_status": "unpaid", "payment_intent": "pi_unpaid"}
+    other = pack | {"metadata": {"product": "other"}}
+    monkeypatch.setattr(stripe.checkout.Session, "list_async", AsyncMock(return_value=page(pack, unpaid_pack, other)))
+    pack_refund = refund | {"id": "re_pack", "amount": 1000, "payment_intent": "pi_pack", "charge": "ch_pack"}
+    monkeypatch.setattr(
+        stripe.Refund, "list_async", AsyncMock(return_value=page(refund, refund | {"status": "failed"}, pack_refund))
+    )
     facts = await sm.stripe_facts(NOW)
     if mixed == "current":
         assert facts is None
         return
     assert [(s["user_id"], s["monthly_usd"]) for s in facts.subscriptions] == [("user_a", 20)]
-    assert facts.invoices == [{"user_id": "user_a", "paid_at": _at("2026-11-30"), "amount_usd": 20}]
+    assert facts.invoices == [
+        {"user_id": "user_a", "paid_at": _at("2026-11-30"), "amount_usd": 20},
+        {"user_id": "user_a", "paid_at": _at("2026-11-29"), "amount_usd": 20},  # a brain-time pack
+    ]
     expected = ({"user_id": "user_a", "paid_at": _at("2026-01-15")},)
     assert facts.first_payments == (None if mixed == "old" else expected)
     assert facts.as_of == NOW
-    assert facts.refunds == [{"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 5}]
+    assert facts.refunds == [
+        {"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 5},
+        {"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 10},
+    ]
 
 
 async def test_compute_keeps_stripe_revenue_when_posthog_and_openai_are_unavailable(monkeypatch):
@@ -356,6 +377,9 @@ async def test_failed_stripe_page_does_not_return_partial_or_cached_zero(monkeyp
         for row in ():
             yield row
 
+    monkeypatch.setattr(
+        stripe.checkout.Session, "list_async", AsyncMock(return_value=SimpleNamespace(auto_paging_iter=complete_pages))
+    )
     monkeypatch.setattr(
         stripe.Subscription,
         "list_async",

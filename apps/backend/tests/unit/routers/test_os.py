@@ -85,6 +85,7 @@ async def test_first_account_read_starts_a_seven_day_trial(users, clock):
         "nextChargeAt": None,
         "trialVoiceLeftS": 120 * 60,
         "team": False,
+        "brain": None,
     }
 
 

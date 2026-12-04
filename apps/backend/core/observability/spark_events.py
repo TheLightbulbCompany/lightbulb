@@ -48,7 +48,7 @@ def _nonnegative_amount(v: object) -> bool:
 
 
 _METHOD = _enum("apple", "google", "email")
-_PROVIDER = _enum("chatgpt", "claude")
+_PROVIDER = _enum("chatgpt", "claude", "spark")
 _PERMISSION = _enum("microphone", "accessibility", "screen_recording")
 _TASK_SOURCE = _enum("voice", "typed", "automation")
 _TALK_KIND = _enum("hold", "handsFree", "typed", "wakeWord", "none")
@@ -154,9 +154,14 @@ APP_EVENTS: dict[str, dict[str, Callable[[object], bool]]] = {
 
 # Enforced for the server event families listed here. None keeps existing trusted properties as supplied.
 SERVER_EVENT_PROPERTIES: dict[str, dict[str, Callable[[object], bool] | None]] = {
-    "payment_succeeded": {"amount_usd": _nonnegative_amount, "interval": _enum("month")},
+    "payment_succeeded": {
+        "amount_usd": _nonnegative_amount,
+        "interval": _enum("month", "once"),
+        "kind": _enum("topup"),  # absent for the subscription; a brain-time pack is "topup"
+    },
     "payment_failed": {"amount_usd": _nonnegative_amount},
-    "refund_issued": {"amount_usd": _nonnegative_amount},
+    "refund_issued": {"amount_usd": _nonnegative_amount, "kind": _enum("topup")},
+    "brain_topup_paid": {"packs": lambda v: type(v) is int and v > 0, "amount_usd": _nonnegative_amount},
     "voice_session_ended": {
         "seconds": None,
         "kind": None,

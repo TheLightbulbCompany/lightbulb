@@ -117,6 +117,25 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     """Platform key for GPT-Live voice sessions. From Secrets Manager. Not a real ``sk-`` key ⇒ calls 503 voice_unavailable."""
 
+    #: Spark's included brain: one OpenRouter key per person on our account (core/services/brain_key.py). The
+    #: management key is workspace-scoped, from Secrets Manager; one that does not start with ``sk-or-`` (the CDK
+    #: placeholder) means not configured, and POST /os/brain-key answers 503 brain_unavailable.
+    OPENROUTER_MANAGEMENT_KEY: str = ""
+    OPENROUTER_WORKSPACE_ID: str = ""
+    #: The stage KMS key (ARN) that encrypts each person's brain key at rest. Set by CDK.
+    KMS_KEY_ARN: str = ""
+    #: What a person may spend per month, in model dollars: while on trial, then once subscribed. A top-up pack costs
+    #: SPARK_BRAIN_PACK_PRICE_CENTS and adds SPARK_BRAIN_PACK_USD (owner's suggestion, 2026-12-03, to be confirmed).
+    SPARK_BRAIN_TRIAL_USD: float = 1.0
+    SPARK_BRAIN_MONTHLY_USD: float = 5.0
+    SPARK_BRAIN_PACK_PRICE_CENTS: int = 1000
+    SPARK_BRAIN_PACK_USD: float = 8.0
+    #: The OpenRouter model (openrouter.ai/api/v1/models, checked 2026-12-03: image input, tools, /responses, 1.05M
+    #: context, $1/$5 per M tokens). The owner picks the final model; changing it needs no app release.
+    SPARK_BRAIN_MODEL: str = "openai/gpt-6.1-terra"
+    #: The Codex model-catalog entry sent to the engine, as JSON; empty: the default built from SPARK_BRAIN_MODEL.
+    SPARK_BRAIN_CATALOG_JSON: str = ""
+
     # Spark admin Costs API. Configure exact voice line items once the live project is verified.
     OPENAI_ADMIN_KEY: str = ""
     OPENAI_LIVE_PROJECT_ID: str = ""

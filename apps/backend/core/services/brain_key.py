@@ -16,6 +16,7 @@ import asyncio
 import base64
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -177,7 +178,9 @@ async def _create(user_id: str, status: str, now: int) -> dict:
             UpdateExpression="SET os_brain_key_hash = :h, os_brain_key_enc = :e, os_brain_period = :p, "
             "os_brain_period_start_usage = :z, os_brain_included_usd = :i, "
             "os_brain_topup_left = if_not_exists(os_brain_topup_left, :z)",
-            ConditionExpression="attribute_exists(os_trial_ends_at) AND attribute_not_exists(os_brain_key_hash)",
+            # os_deleted_at: an account deletion that has begun must not get a key it will not delete at OpenRouter.
+            ConditionExpression="attribute_exists(os_trial_ends_at) AND attribute_not_exists(os_brain_key_hash) "
+            "AND attribute_not_exists(os_deleted_at)",
             ExpressionAttributeValues={
                 ":h": hash_,
                 ":e": await _encrypt(user_id, key),
@@ -197,11 +200,15 @@ async def _create(user_id: str, status: str, now: int) -> dict:
         raise BrainUnavailable from e  # no account row, or the write failed
 
 
-async def reconcile(user_id: str, row: dict, status: str, now: int) -> tuple[dict, float]:
-    """Move the stored state and the key onto what `status` and `now` say, writing only what differs: the state to the
-    row (conditional on what was read, so a concurrent top-up is never overwritten) and the limit and `disabled`
-    to OpenRouter. Returns the new state and the key's usage."""
+async def reconcile(user_id: str, row: dict, status_of: Callable[[dict], str], now: int) -> tuple[dict, float]:
+    """Move the stored state and the key onto what the row's status (`status_of(row)`) and `now` say, writing only
+    what differs: the state to the row (conditional on what was read, so a concurrent top-up is never overwritten)
+    and the limit and `disabled` to OpenRouter. Returns the new state and the key's usage.
+
+    A turn-on re-reads the row after its PATCH: a cancellation writes its status before it turns the key off, so a
+    request that read the old status either sees the new one here or its PATCH lands before the cancellation's."""
     for _ in range(3):
+        status = status_of(row)
         key = (await _call("GET", row["os_brain_key_hash"])).get("data") or {}
         usage, key_limit = _numbers(key)
         old = _stored(row)
@@ -238,16 +245,23 @@ async def reconcile(user_id: str, row: dict, status: str, now: int) -> tuple[dic
             patch["disabled"] = status == "ended"
         if patch:
             await _call("PATCH", row["os_brain_key_hash"], **patch)
+        if patch.get("disabled") is False and _ended(await _row(user_id), status_of):
+            await _call("PATCH", row["os_brain_key_hash"], disabled=True)
+            raise BrainUnavailable  # ended while this ran
         return new, usage
     raise BrainUnavailable
 
 
-async def issue(user_id: str, row: dict, status: str, now: int) -> dict:
+def _ended(row: dict, status_of: Callable[[dict], str]) -> bool:
+    return not row.get("os_trial_ends_at") or row.get("os_deleted_at") is not None or status_of(row) == "ended"
+
+
+async def issue(user_id: str, row: dict, status_of: Callable[[dict], str], now: int) -> dict:
     """What POST /os/brain-key returns, less the top-up link: the person's key (created on first use), the model
-    and its catalog entry, and the brain time left. `status` is `trial` or `active`."""
+    and its catalog entry, and the brain time left. The row's status is `trial` or `active`."""
     if not row.get("os_brain_key_hash"):
-        row = await _create(user_id, status, now)
-    state, usage = await reconcile(user_id, row, status, now)
+        row = await _create(user_id, status_of(row), now)
+    state, usage = await reconcile(user_id, row, status_of, now)
     return {
         "key": await _decrypt(user_id, row["os_brain_key_enc"]),
         "model": settings.SPARK_BRAIN_MODEL,
@@ -305,7 +319,7 @@ async def add_topup(user_id: str, session_id: str, packs: int) -> dict | None:
                 _users().update_item,
                 Key={"user_id": user_id},
                 UpdateExpression="ADD os_brain_topup_left :usd, os_brain_topup_sessions :sid",
-                ConditionExpression="attribute_exists(os_trial_ends_at) AND "
+                ConditionExpression="attribute_exists(os_trial_ends_at) AND attribute_not_exists(os_deleted_at) AND "
                 "(attribute_not_exists(os_brain_topup_sessions) OR NOT contains(os_brain_topup_sessions, :s))",
                 ExpressionAttributeValues={
                     ":usd": _dec(packs * settings.SPARK_BRAIN_PACK_USD),

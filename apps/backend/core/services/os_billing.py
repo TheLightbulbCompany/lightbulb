@@ -354,7 +354,19 @@ async def topup_paid(event: dict) -> None:
     packs = sum(int(i["quantity"]) for i in full["line_items"]["data"])
     row = await brain_key.add_topup(user_id, session["id"], packs)
     if row is None:
-        logger.info("spark top-up %s not credited: already credited, or no account for %s", session["id"], user_id)
+        now_row = await _row(user_id)
+        if now_row.get("os_trial_ends_at") and "os_deleted_at" not in now_row:
+            logger.info("spark top-up %s already credited for %s", session["id"], user_id)
+            return
+        # Paid in a tab left open after the account was deleted: nothing can hold the packs, so give the money back.
+        await run_in_thread(
+            stripe.Refund.create,
+            payment_intent=session["payment_intent"],
+            idempotency_key=f"spark-topup-refund-{session['id']}",
+            api_key=settings.STRIPE_SECRET_KEY,
+        )
+        put_metric("os_billing.topup_refunded_no_account")
+        logger.warning("spark top-up %s refunded: no account for %s", session["id"], user_id)
         return
     amount = session["amount_total"] / 100
     spark_events.server_event(user_id, "brain_topup_paid", session["id"], {"packs": packs, "amount_usd": amount})
@@ -369,7 +381,7 @@ async def topup_paid(event: dict) -> None:
     if row.get("os_brain_key_hash") and brain_key.configured():
         now = _now()
         try:
-            await brain_key.reconcile(user_id, row, status(row, now), now)
+            await brain_key.reconcile(user_id, row, lambda r: status(r, now), now)
         except Exception:  # noqa: BLE001
             put_metric("os_billing.brain_limit_failed")
             logger.warning("spark brain limit not moved for %s", user_id, exc_info=True)
@@ -624,7 +636,7 @@ async def _sync_brain(user_id: str, old_row: dict) -> None:
         return
     try:
         row, now = await _row(user_id), _now()
-        await brain_key.reconcile(user_id, row, status(row, now), now)
+        await brain_key.reconcile(user_id, row, lambda r: status(r, now), now)
     except Exception:  # noqa: BLE001
         put_metric("os_billing.brain_sync_failed")
         logger.warning("spark brain key not synced for %s", user_id, exc_info=True)

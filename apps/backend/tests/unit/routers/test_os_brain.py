@@ -274,6 +274,7 @@ def topup_event(created=1_800_000_000, user="user_a", paid="paid", product="spar
                 "id": "cs_1",
                 "payment_status": paid,
                 "amount_total": 2000,
+                "payment_intent": "pi_1",
                 "metadata": {"product": product, "user_id": user},
             }
         },
@@ -317,12 +318,35 @@ async def test_topup_before_any_key_waits_in_the_row_and_counts_when_the_key_is_
     assert router.live()[0]["limit"] == 21.0
 
 
-async def test_unpaid_other_product_and_unknown_person_top_ups_add_nothing(users, clock, router, stripe_session):
+async def test_unpaid_other_product_and_unknown_person_top_ups_add_nothing(
+    users, clock, router, stripe_session, monkeypatch
+):
     await account(users, **SUBSCRIBED)
+    monkeypatch.setattr("stripe.Refund.create", refund := Mock())
     await os_billing.topup_paid(topup_event(paid="unpaid"))
     await os_billing.topup_paid(topup_event(user="user_nobody"))
     assert os_billing.stripe_handler(topup_event(product="other")) is None
     assert "os_brain_topup_left" not in row(users)
+    refund.assert_called_once()  # the paid one with no account behind it is given back
+    assert refund.call_args.kwargs["payment_intent"] == "pi_1"
+
+
+async def test_a_topup_paid_after_the_account_deletion_began_is_refunded_not_credited(
+    users, clock, router, stripe_session, monkeypatch
+):
+    await account(users, **SUBSCRIBED, os_deleted_at=START)
+    monkeypatch.setattr("stripe.Refund.create", refund := Mock())
+    await os_billing.topup_paid(topup_event())
+    assert "os_brain_topup_left" not in row(users)
+    assert refund.call_args.kwargs["idempotency_key"] == "spark-topup-refund-cs_1"
+
+
+async def test_a_redelivered_topup_is_not_refunded(users, clock, router, stripe_session, monkeypatch):
+    await account(users, **SUBSCRIBED)
+    monkeypatch.setattr("stripe.Refund.create", refund := Mock())
+    await os_billing.topup_paid(topup_event())
+    await os_billing.topup_paid(topup_event())
+    refund.assert_not_called()
 
 
 async def test_a_failed_limit_move_does_not_fail_the_webhook_and_heals_on_the_next_call(
@@ -384,6 +408,24 @@ async def test_a_cancel_whose_key_disable_fails_raises_so_stripe_retries(users, 
     monkeypatch.setattr(brain_key, "reconcile", AsyncMock(side_effect=httpx.ConnectError("openrouter down")))
     with pytest.raises(httpx.ConnectError):
         await os_billing.sync_subscription(subscription_event("canceled"))
+
+
+async def test_a_stale_request_cannot_turn_a_cancelled_key_back_on(users, clock, router, stripe_sub):
+    await account(users, **SUBSCRIBED, os_trial_ends_at=START - 1)
+    await req("POST", "/os/brain-key")
+    stale = row(users)  # a brain-key request read the row while still subscribed
+    stripe_sub("canceled")
+    await os_billing.sync_subscription(subscription_event("canceled"))
+    assert router.live()[0]["disabled"] is True
+    with pytest.raises(brain_key.BrainUnavailable):
+        await brain_key.reconcile("user_a", stale, lambda r: os_billing.status(r, START), START)
+    assert router.live()[0]["disabled"] is True
+
+
+async def test_no_first_key_once_the_account_deletion_began(users, clock, router):
+    await account(users, os_deleted_at=START)
+    assert (await req("POST", "/os/brain-key")).status_code == 503
+    assert router.live() == []
 
 
 async def test_deleting_the_account_deletes_the_key(users, clock, router, monkeypatch):

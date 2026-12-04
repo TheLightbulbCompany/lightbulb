@@ -146,14 +146,23 @@ async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch,
         "amount_total": 2000,
         "currency": "usd",
         "created": _at("2026-11-29"),
-        "payment_intent": "pi_pack",
+        "payment_intent": {
+            "id": "pi_pack",
+            "latest_charge": {"created": _at("2026-11-30")},
+        },  # opened 11-29, paid 11-30
     }
+    old_pack = pack | {"created": _at("2026-01-01"), "payment_intent": "pi_old"}  # bought before the window
     unpaid_pack = pack | {"payment_status": "unpaid", "payment_intent": "pi_unpaid"}
     other = pack | {"metadata": {"product": "other"}}
-    monkeypatch.setattr(stripe.checkout.Session, "list_async", AsyncMock(return_value=page(pack, unpaid_pack, other)))
-    pack_refund = refund | {"id": "re_pack", "amount": 1000, "payment_intent": "pi_pack", "charge": "ch_pack"}
     monkeypatch.setattr(
-        stripe.Refund, "list_async", AsyncMock(return_value=page(refund, refund | {"status": "failed"}, pack_refund))
+        stripe.checkout.Session, "list_async", AsyncMock(return_value=page(pack, old_pack, unpaid_pack, other))
+    )
+    pack_refund = refund | {"id": "re_pack", "amount": 1000, "payment_intent": "pi_pack", "charge": "ch_pack"}
+    old_pack_refund = pack_refund | {"id": "re_old", "amount": 300, "payment_intent": "pi_old"}
+    monkeypatch.setattr(
+        stripe.Refund,
+        "list_async",
+        AsyncMock(return_value=page(refund, refund | {"status": "failed"}, pack_refund, old_pack_refund)),
     )
     facts = await sm.stripe_facts(NOW)
     if mixed == "current":
@@ -162,7 +171,7 @@ async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch,
     assert [(s["user_id"], s["monthly_usd"]) for s in facts.subscriptions] == [("user_a", 20)]
     assert facts.invoices == [
         {"user_id": "user_a", "paid_at": _at("2026-11-30"), "amount_usd": 20},
-        {"user_id": "user_a", "paid_at": _at("2026-11-29"), "amount_usd": 20},  # a brain-time pack
+        {"user_id": "user_a", "paid_at": _at("2026-11-30"), "amount_usd": 20},  # a brain-time pack, when paid
     ]
     expected = ({"user_id": "user_a", "paid_at": _at("2026-01-15")},)
     assert facts.first_payments == (None if mixed == "old" else expected)
@@ -170,6 +179,7 @@ async def test_stripe_reads_all_pages_and_uses_invoice_payment_date(monkeypatch,
     assert facts.refunds == [
         {"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 5},
         {"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 10},
+        {"user_id": "user_a", "at": _at("2026-12-01"), "amount_usd": 3},  # the older pack's refund still counts
     ]
 
 

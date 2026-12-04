@@ -377,6 +377,15 @@ async def test_cancelling_turns_the_key_off_and_resubscribing_turns_it_on(users,
     assert router.live()[0]["disabled"] is False
 
 
+async def test_a_cancel_whose_key_disable_fails_raises_so_stripe_retries(users, clock, router, stripe_sub, monkeypatch):
+    await account(users, **SUBSCRIBED, os_trial_ends_at=START - 1)
+    await req("POST", "/os/brain-key")
+    stripe_sub("canceled")
+    monkeypatch.setattr(brain_key, "reconcile", AsyncMock(side_effect=httpx.ConnectError("openrouter down")))
+    with pytest.raises(httpx.ConnectError):
+        await os_billing.sync_subscription(subscription_event("canceled"))
+
+
 async def test_deleting_the_account_deletes_the_key(users, clock, router, monkeypatch):
     await account(users)
     await req("POST", "/os/brain-key")

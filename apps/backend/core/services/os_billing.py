@@ -618,7 +618,8 @@ async def sync_subscription(event: dict, _billing_service=None) -> None:
 
 async def _sync_brain(user_id: str, old_row: dict) -> None:
     """Follow the person's status with their brain key: subscribed raises it to the monthly amount and turns it on, a
-    status that is `ended` turns it off (top-ups stay). Best effort, since every call for the key brings it up to date."""
+    status that is `ended` turns it off (top-ups stay). A failure raises, so the webhook answers 500 and Stripe retries:
+    an engine holding a cached key never asks again, so a missed disable would leave the key on."""
     if not (old_row.get("os_brain_key_hash") and brain_key.configured()):
         return
     try:
@@ -627,6 +628,7 @@ async def _sync_brain(user_id: str, old_row: dict) -> None:
     except Exception:  # noqa: BLE001
         put_metric("os_billing.brain_sync_failed")
         logger.warning("spark brain key not synced for %s", user_id, exc_info=True)
+        raise
 
 
 _STATUSES = (

@@ -1,5 +1,14 @@
 # AGENTS.md
 
+> **The code moved on 5 Dec 2026. Do not change anything here.** The website, the backend, the AWS setup and the
+> phone relay now live in `TheLightbulbCompany/lightbulb-os` (`apps/frontend`, `apps/backend`, `apps/infra`,
+> `apps/relay`), with this repo's history. The rules below moved there as `AGENTS.server.md`. `deploy.yml` is
+> disabled here and Vercel no longer builds from this repo, so a change made here is deployed by nothing. `main` is
+> locked.
+>
+> What still lives here, and why this repo stays public: Spark's downloads and update feeds (the files on the
+> `spark` and `spark-windows` Releases; release scripts keep uploading to them) and `sign-cli-release.yml`.
+
 Guidance for Codex and other coding agents. This is a copy of `CLAUDE.md`; edit both together. If they disagree, `CLAUDE.md` wins.
 
 ## What this repo is
